@@ -356,8 +356,8 @@ def screener(limit: int = 50) -> dict:
         run_id = _latest_run(ch, a, d)
         recs = ch.query_pit(
             RECS, a,
-            columns="symbol, name, industry, entry_hi AS close, composite, sleeve, "
-                    "reasons, rr, expectancy_atr, action",
+            columns="symbol, name, industry, horizon, entry_lo, entry_hi, stop, target, atr14, "
+                    "entry_hi AS close, composite, sleeve, reasons, rr, expectancy_atr, action",
             where=f"d = '{d}' AND run_id = '{run_id}'",
             order_by="composite DESC", limit=limit,
         ) if run_id else pl.DataFrame()
@@ -375,8 +375,22 @@ def screener(limit: int = 50) -> dict:
                     on="symbol", how="left")
               .sort("composite", descending=True)
               if not recs.is_empty() else recs)
+        from ta_quant.challenger import realistic_display_target
+
         rows = _rows(df)
         for r in rows:
+            lo_px = float(r.get("entry_lo") or 0.0)
+            hi_px = float(r.get("entry_hi") or 0.0)
+            st_px = float(r.get("stop") or 0.0)
+            tg_px = float(r.get("target") or 0.0)
+            if r.get("horizon") == "POSITIONAL" and hi_px > 0 and tg_px >= hi_px * 1.8:
+                mid_px = round((lo_px + hi_px) / 2.0, 2) if lo_px > 0 else hi_px
+                disp_tg = realistic_display_target(
+                    mid_px, st_px, "POSITIONAL", entry_hi=hi_px, atr=float(r.get("atr14") or 0.0)
+                )
+                r["rr"] = round((disp_tg - mid_px) / max(0.01, mid_px - st_px), 2)
+            for tmp_k in ("horizon", "entry_lo", "entry_hi", "stop", "target", "atr14"):
+                r.pop(tmp_k, None)
             r.setdefault("ret_1d", None)
             r.setdefault("ret_21d", None)
             r.setdefault("rvol_20", None)
@@ -398,7 +412,7 @@ def recommendations() -> dict:
         df = ch.query_pit(
             RECS, a,
             columns="rec_id AS id, symbol, name, industry, action, sleeve, horizon, "
-                    "entry_lo, entry_hi, stop, target, qty, notional, would_qty, "
+                    "entry_lo, entry_hi, stop, target, atr14, qty, notional, would_qty, "
                     "would_notional, would_risk_rupees, afford_note, risk_rupees, "
                     "risk_pct, rr, cost_bps, expectancy_atr, composite, reasons, "
                     "trend_20, trend_63, trend_252, "
@@ -412,11 +426,24 @@ def recommendations() -> dict:
             df = df.unique(subset=["id"], keep="last").sort(
                 ["action", "composite"], descending=[False, True]
             ).head(60)
+        from ta_quant.challenger import realistic_display_target
+
         rows = []
         for r in _rows(df):
+            lo_px = float(r.get("entry_lo") or 0.0)
+            hi_px = float(r.get("entry_hi") or 0.0)
+            st_px = float(r.get("stop") or 0.0)
+            tg_px = float(r.get("target") or 0.0)
+            if r.get("horizon") == "POSITIONAL" and hi_px > 0 and tg_px >= hi_px * 1.8:
+                mid_px = round((lo_px + hi_px) / 2.0, 2) if lo_px > 0 else hi_px
+                disp_tg = realistic_display_target(
+                    mid_px, st_px, "POSITIONAL", entry_hi=hi_px, atr=float(r.get("atr14") or 0.0)
+                )
+                r["target"] = disp_tg
+                r["rr"] = round((disp_tg - mid_px) / max(0.01, mid_px - st_px), 2)
             rows.append({
                 **{k: v for k, v in r.items()
-                   if k not in ("barrier_state", "barrier_wide", "p_up", "p_dn", "p_vert",
+                   if k not in ("atr14", "barrier_state", "barrier_wide", "p_up", "p_dn", "p_vert",
                                 "ci_lo", "ci_hi", "n_eff", "barrier_reason")},
                 "barrier": {
                     "state": r.get("barrier_state") or "UNAVAILABLE",
@@ -575,26 +602,66 @@ def portfolio() -> dict:
         except Exception:  # noqa: BLE001
             trades = []
 
+        from ta_quant.challenger import realistic_display_target, runner_stage_rules
+        from ta_quant.weights import load_challenger_weights
+
+        w_mv = load_challenger_weights()
+        pos_rows = []
+        for p in pf.positions:
+            is_runner = bool(p.horizon == "POSITIONAL" or p.target >= p.entry * 1.8)
+            eff_tr, active_dma = runner_stage_rules(p.entry, p.stop, p.last, w_mv)
+            disp_target = (
+                realistic_display_target(
+                    max(p.entry, p.last), p.stop, p.horizon, entry_hi=max(p.entry, p.last)
+                )
+                if is_runner
+                else (p.target if p.target > 0 else None)
+            )
+            denom = max(0.01, p.entry - p.stop) if p.entry > p.stop else max(0.01, p.last - p.stop)
+            disp_rr = (
+                round((disp_target - max(p.entry, p.last)) / denom, 2)
+                if disp_target is not None and disp_target > max(p.entry, p.last)
+                else None
+            )
+            pos_rows.append({
+                "symbol": p.symbol,
+                "industry": p.industry,
+                "qty": p.qty,
+                "entry": p.entry,
+                "last": p.last,
+                "stop": p.stop,
+                "target": disp_target,
+                "exec_target": p.target if p.target > 0 else None,
+                "rr": disp_rr,
+                "trailing_runner": is_runner,
+                "trail_pct": eff_tr if is_runner else None,
+                "dma_floor": active_dma if is_runner else None,
+                "pnl": (p.last - p.entry) * p.qty,
+                "pnl_pct": (p.last / p.entry - 1) if p.entry else 0.0,
+                "risk_rupees": p.risk_rupees,
+                "opened": p.opened.isoformat() if hasattr(p.opened, "isoformat") else str(p.opened),
+                "horizon": p.horizon,
+            })
+
         return {
             "equity": pf.equity, "cash": pf.cash, "deployed": pf.deployed,
             "n_positions": len(pf.positions),
             "heat_pct": pf.principal_heat_pct, "drawdown_pct": pf.drawdown_pct,
             "watermark": max(pf.watermark, pf.equity),
-            "positions": [
-                {"symbol": p.symbol, "industry": p.industry, "qty": p.qty,
-                 "entry": p.entry, "last": p.last, "stop": p.stop,
-                 "target": p.target if p.target > 0 else None,
-                 "pnl": (p.last - p.entry) * p.qty,
-                 "pnl_pct": (p.last / p.entry - 1) if p.entry else 0.0,
-                 "risk_rupees": p.risk_rupees,
-                 "opened": p.opened.isoformat() if hasattr(p.opened, "isoformat") else str(p.opened),
-                 "horizon": p.horizon}
-                for p in pf.positions
-            ],
+            "positions": pos_rows,
             "trades": trades,
             "equity_curve": equity_curve,
             "benchmark_curve": benchmark_curve,
         }
+
+
+@app.post("/api/portfolio/sync-live")
+def sync_live_portfolio() -> dict:
+    """Fetch free live / 15m intraday prices (Yahoo -> Google fallback) for open positions."""
+    from ta_quant.intraday import sync_intraday_positions
+
+    with _ch() as ch:
+        return sync_intraday_positions(ch, force=True)
 
 
 # ------------------------------------------------------------------ paper trading
@@ -645,6 +712,15 @@ def paper_buy(body: dict) -> dict:
         horizon = str(rec.get("horizon") or body.get("horizon") or "SWING")
         sleeve = str(rec.get("sleeve") or body.get("sleeve") or "MOMENTUM_BREAKOUT")
 
+        from ta_quant.weights import load_challenger_weights
+
+        w_mv = load_challenger_weights()
+        exec_target = (
+            round(price * w_mv.target_multiple, 2)
+            if horizon == "POSITIONAL" and not body.get("target")
+            else target
+        )
+
         pos_df = pl.DataFrame([{
             "as_of": a.ts,
             "symbol": symbol,
@@ -653,7 +729,7 @@ def paper_buy(body: dict) -> dict:
             "entry": price,
             "last": price,
             "stop": stop,
-            "target": target,
+            "target": exec_target,
             "opened": d,
             "horizon": horizon,
             "sleeve": sleeve,

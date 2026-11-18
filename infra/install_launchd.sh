@@ -28,7 +28,7 @@
 set -u
 ROOT=/Users/msuhi00/Projects/trading-agent
 DEST="$HOME/Library/LaunchAgents"
-AGENTS=(com.tradingagent.clickhouse com.tradingagent.mongod com.tradingagent.api com.tradingagent.nightly)
+AGENTS=(com.tradingagent.clickhouse com.tradingagent.mongod com.tradingagent.api com.tradingagent.nightly com.tradingagent.intraday)
 UID_N=$(id -u)
 
 case "${1:-status}" in

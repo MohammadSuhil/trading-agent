@@ -42,10 +42,72 @@ if TYPE_CHECKING:
 __all__ = [
     "compute_multivariant_bonus",
     "monthly_rebalance_dates",
+    "realistic_display_target",
     "run_backtest_v2",
+    "runner_stage_rules",
     "score_universe_v2",
     "screen_session_v2",
 ]
+
+
+def runner_stage_rules(
+    entry: float,
+    cur_stop: float,
+    peak_price: float,
+    w: ChallengerWeights,
+) -> tuple[float, int]:
+    """Return `(effective_trail_pct, active_dma_window)` for a POSITIONAL runner.
+
+    Two-stage progressive profit protection:
+      1. Early trend (before reaching first structural target `+27%` / ~3R):
+         wide `w.trail_drawdown_pct` (17%) trail + `200-DMA` floor so routine
+         13-15% bull-market pullbacks do not shake out multi-month winners.
+      2. Post-Target-1 (`peak >= entry * (1 + profit_lock_gain_pct)` or stop has
+         already ratcheted into the locked-profit zone): tightens trail to
+         `w.profit_lock_trail_pct` (12%) and lifts the trend floor to `50-DMA`
+         (and to `20-DMA` once climax-extended above `w.climax_gain_pct`, +60%).
+    """
+    if entry <= 0:
+        return w.trail_drawdown_pct, w.sma_exit_window
+    climax_px = entry * (1.0 + w.climax_gain_pct)
+    climax_stop_floor = round(climax_px * (1.0 - w.profit_lock_trail_pct), 2) - 0.05
+    if peak_price >= climax_px or cur_stop >= climax_stop_floor:
+        return w.profit_lock_trail_pct, 20
+
+    lock_px = entry * (1.0 + w.profit_lock_gain_pct)
+    lock_stop_floor = round(lock_px * (1.0 - w.profit_lock_trail_pct), 2) - 0.05
+    if peak_price >= lock_px or cur_stop >= lock_stop_floor:
+        return w.profit_lock_trail_pct, 50
+
+    return w.trail_drawdown_pct, w.sma_exit_window
+
+
+def realistic_display_target(
+    ref_price: float,
+    stop: float,
+    horizon: str,
+    *,
+    entry_hi: float = 0.0,
+    atr: float = 0.0,
+) -> float:
+    """Compute a realistic UI/plan milestone target while backend runners keep 5x ceiling.
+
+    Backend POSITIONAL execution stores `entry * w.target_multiple` (5.0x) so
+    intraday and EOD trailing stops ride multi-month winners without capping
+    upside. Showing 5x on cards or in the portfolio table produced ~50:1 R:R
+    figures and compressed rails. Here SWING plans quote a ~2R / 3.5-ATR target
+    (+8%..+22%) and POSITIONAL plans quote a ~3R / 6.5-ATR first structural
+    milestone (+15%..+35%), strictly above `entry_hi` so geometry holds.
+    """
+    risk = max(ref_price * 0.04, ref_price - stop) if ref_price > stop else ref_price * 0.075
+    floor_px = max(entry_hi + 0.05, ref_price * (1.08 if horizon == Horizon.SWING.value else 1.15))
+    if horizon == Horizon.SWING.value:
+        raw = ref_price + max(2.0 * risk, 3.5 * atr)
+        cap_px = max(floor_px + 0.05, ref_price * 1.22)
+    else:
+        raw = ref_price + max(3.0 * risk, 6.5 * atr)
+        cap_px = max(floor_px + 0.05, ref_price * 1.35)
+    return round(min(cap_px, max(floor_px, raw)), 2)
 
 
 def compute_multivariant_bonus(
@@ -242,14 +304,30 @@ def screen_session_v2(
     for pos in prior_positions:
         row = day_by_sym.get(pos.symbol, {})
         close = float(row.get("close") or pos.last)
+        high = float(row.get("high") or close)
+        low = float(row.get("low") or close)
+        sma20 = float(row.get("sma20") or 0.0)
+        sma50 = float(row.get("sma50") or 0.0)
         sma200 = float(row.get("sma200") or 0.0)
         atr = float(row.get("atr14") or (close * 0.02))
         rk = rank_map.get(pos.symbol, 999_999)
         ret_z20_pos = float(row.get("ret_z_20") or 0.0)
         hold_days = (d - pos.opened).days if hasattr(pos.opened, "year") else 0
 
-        hit_stop = close <= pos.stop
-        hit_sma = sma200 > 0 and close < sma200
+        peak_ref = max(close, high, pos.last)
+        eff_trail, active_dma = runner_stage_rules(pos.entry, pos.stop, peak_ref, w)
+        if active_dma == 20:
+            active_sma_val = sma20 or sma50 or sma200
+        elif active_dma == 50:
+            active_sma_val = sma50 or sma200
+        else:
+            active_sma_val = sma200
+
+        # Intraday low, not close: the paper book (nightly.step_paper_book)
+        # fills the stop on `low <= stop` (I-14). Testing the close here let
+        # a card say HOLD for a position the same run then stopped out.
+        hit_stop = low <= pos.stop
+        hit_sma = active_sma_val > 0 and close < active_sma_val
         hit_rank = is_rebalance_day and rk > w.hold_rank_buffer
         hit_swing_exit = (
             strict_prod
@@ -265,12 +343,15 @@ def screen_session_v2(
             if hit_stop:
                 note = "STOP_DISCIPLINE: price breached stop"
             elif hit_sma:
-                note = "TREND_REVERSAL: close broke below 200-DMA"
+                note = f"TREND_REVERSAL: close broke below {active_dma}-DMA"
             elif hit_swing_exit:
                 note = (
                     "TIME_STOP: swing holding limit reached"
                     if hold_days >= 18
-                    else "TARGET_REACHED: OU equilibrium mean-reversion exit"
+                    # Not the target barrier: the price never had to touch
+                    # pos.target. Calling it TARGET_REACHED made the book
+                    # record barrier_hit=UP for a discretionary close-out.
+                    else "PROFIT_TAKE: up 3%+ from entry and stretched above its 20-day mean"
                 )
             else:
                 note = f"ROTATE: rank {rk} > {w.hold_rank_buffer}"
@@ -280,18 +361,34 @@ def screen_session_v2(
             surviving_syms.add(pos.symbol)
             ind_counts[pos.industry] = ind_counts.get(pos.industry, 0) + 1
             reasons = [ReasonCode.MULTI_HORIZON_MOMENTUM.value, ReasonCode.MA_STACK_ALIGNED.value]
+            dma_tag = (
+                f"above {active_dma}-DMA ({round(eff_trail * 100)}% trail)"
+                if active_dma < 200
+                else f"above {active_dma}-DMA"
+            )
             if rk <= 10_000:
-                note = f"HOLD: rank #{rk} <= {w.hold_rank_buffer}, above 200-DMA"
+                note = f"HOLD: rank #{rk} <= {w.hold_rank_buffer}, {dma_tag}"
             else:
-                note = f"HOLD: {pos.horizon} position above 200-DMA"
-            if close > pos.entry * (1.0 + w.trail_activate_gain_pct):
-                st = max(round(pos.stop, 2), round(close * (1.0 - w.trail_drawdown_pct), 2))
+                note = f"HOLD: {pos.horizon} position {dma_tag}"
+            peak_bar = max(close, high)
+            if peak_bar > pos.entry * (1.0 + w.trail_activate_gain_pct):
+                cand_st = round(peak_bar * (1.0 - eff_trail), 2)
+                st = max(round(pos.stop, 2), cand_st) if cand_st < close * 0.998 else round(pos.stop, 2)
             else:
                 st = round(pos.stop, 2)
 
-        tgt = round(pos.target if pos.target > 0 else pos.entry * w.target_multiple, 2)
+        pos_h = pos.horizon if strict_prod and pos.horizon else Horizon.POSITIONAL.value
         e_lo = round(pos.entry * (1.0 - w.entry_band_pct), 2)
         e_hi = round(pos.entry * (1.0 + w.entry_band_pct), 2)
+        if st >= e_lo:
+            ref_band = max(close, st * (1.0 + w.entry_band_pct + 0.01))
+            e_lo = round(max(st + 0.05, ref_band * (1.0 - w.entry_band_pct)), 2)
+            e_hi = round(max(e_lo + 0.05, ref_band * (1.0 + w.entry_band_pct)), 2)
+
+        if pos_h == Horizon.SWING.value and 0 < pos.target < pos.entry * 1.6 and pos.target > max(e_hi, close):
+            tgt = round(pos.target, 2)
+        else:
+            tgt = realistic_display_target(max(pos.entry, close), st, pos_h, entry_hi=e_hi, atr=atr)
         notional = round(pos.qty * close, 2)
 
         if not is_sell:
@@ -545,8 +642,10 @@ def screen_session_v2(
         would_alloc = min(target_slot_notional, adtv_20 * cfg.max_pct_of_adtv)
         would_qty = int(would_alloc // close)
         would_notional = round(would_qty * close, 2)
+        entry_lo = round(close * (1.0 - w.entry_band_pct), 2)
+        entry_hi = round(close * (1.0 + w.entry_band_pct), 2)
         stop = round(close * (1.0 - stop_pct), 2)
-        target = round(close * target_mult, 2)
+        target = realistic_display_target(close, stop, cand_horizon, entry_hi=entry_hi, atr=atr)
 
         can_buy = (
             rebal_ok
@@ -624,8 +723,8 @@ def screen_session_v2(
             "action": action,
             "sleeve": cand_sleeve,
             "horizon": cand_horizon,
-            "entry_lo": round(close * (1.0 - w.entry_band_pct), 2),
-            "entry_hi": round(close * (1.0 + w.entry_band_pct), 2),
+            "entry_lo": entry_lo,
+            "entry_hi": entry_hi,
             "stop": stop,
             "target": target,
             "qty": qty,
@@ -746,6 +845,7 @@ class _EnsembleStore:
     overnight_spread_21_m: np.ndarray
     up_dn_vol_20_m: np.ndarray
     amihud_21_m: np.ndarray
+    sma20_above_m: np.ndarray
     sma50_above_m: np.ndarray
     sma200_above_m: np.ndarray
     t_drift_63_m: np.ndarray
@@ -927,6 +1027,7 @@ def _build_ensemble_store(
     overnight_spread_21_m = _empty()
     up_dn_vol_20_m = _empty()
     amihud_21_m = _empty()
+    sma20_above_m = _empty(0.0)
     sma50_above_m = _empty(0.0)
     sma200_above_m = _empty(0.0)
     t_drift_63_m = _empty(0.0)
@@ -944,7 +1045,7 @@ def _build_ensemble_store(
     cols_needed = [
         "symbol", "d", "close", "atr14", "adtv_20", "n_trades", "bars_seen", "ret_1d",
         "close_in_range", "overnight_ret_21d", "intraday_ret_21d", "up_down_vol_ratio_20",
-        "amihud_21d", "sma50", "sma200", "t_drift_63", "er_63",
+        "amihud_21d", "sma20", "sma50", "sma200", "t_drift_63", "er_63",
     ]
     for r in panel_ind.filter(pl.col("symbol").is_in(symbols)).select(cols_needed).iter_rows(named=True):
         ti = date_to_idx.get(r["d"])
@@ -971,7 +1072,8 @@ def _build_ensemble_store(
             up_dn_vol_20_m[ti, si] = float(r["up_down_vol_ratio_20"])
         if r["amihud_21d"] is not None:
             amihud_21_m[ti, si] = float(r["amihud_21d"])
-        s50, s200 = r["sma50"], r["sma200"]
+        s20, s50, s200 = r["sma20"], r["sma50"], r["sma200"]
+        sma20_above_m[ti, si] = 1.0 if (s20 is not None and cl > float(s20)) else 0.0
         sma50_above_m[ti, si] = 1.0 if (s50 is not None and cl > float(s50)) else 0.0
         sma200_above_m[ti, si] = 1.0 if (s200 is not None and cl > float(s200)) else 0.0
         if r["t_drift_63"] is not None:
@@ -1109,7 +1211,7 @@ def _build_ensemble_store(
         adtv20_m=adtv20_m, trades_m=trades_m, listed_m=listed_m, ret1d_m=ret1d_m,
         close_in_range_m=close_in_range_m, overnight_spread_21_m=overnight_spread_21_m,
         up_dn_vol_20_m=up_dn_vol_20_m, amihud_21_m=amihud_21_m,
-        sma50_above_m=sma50_above_m, sma200_above_m=sma200_above_m,
+        sma20_above_m=sma20_above_m, sma50_above_m=sma50_above_m, sma200_above_m=sma200_above_m,
         t_drift_63_m=t_drift_63_m, er_63_m=er_63_m, beta63_m=beta63_m,
         res_ret_m=res_ret_m, res_mom_63_m=res_mom_63_m, ou_s_m=ou_s_m, ou_tau_m=ou_tau_m,
         sym_barrier_edge_m=sym_barrier_edge_m,
@@ -1234,7 +1336,6 @@ def _run_metavoter_4tier_backtest(
     min_v1_notional = TIERED_DEFAULT.min_notional
     min_tac_notional = 20_000.0
     bear_tr = w.bear_shock_winner_trail_pct
-    v24_tr = 0.17
 
     lot_var: dict[str, str] = {}
     session_regimes: dict[date, str] = {}
@@ -1275,8 +1376,9 @@ def _run_metavoter_4tier_backtest(
                     if oid not in broker.pending_exits:
                         broker.schedule_exit(oid, reason="OU_EXIT")
             else:
-                eff_trail = bear_tr if (reg == MacroRegime.BEAR_HIGH_VOL_SHOCK.value and b50 < 0.35) else v24_tr
-                if lot.max_high_seen > lot.entry_price * 1.08:
+                stage_tr, _ = runner_stage_rules(lot.entry_price, lot.stop, lot.max_high_seen, w)
+                eff_trail = min(stage_tr, bear_tr) if (reg == MacroRegime.BEAR_HIGH_VOL_SHOCK.value and b50 < 0.35) else stage_tr
+                if lot.max_high_seen > lot.entry_price * (1.0 + w.trail_activate_gain_pct):
                     cs = round(lot.max_high_seen * (1.0 - eff_trail), 2)
                     if cs > lot.stop and cs < lp * 0.998:
                         broker.trail_stop(oid, cs, run_id=run_id, ts=session_ts)
@@ -1318,10 +1420,17 @@ def _run_metavoter_4tier_backtest(
             si = ds.sym_to_idx.get(lot.symbol, -1)
             s200_ok = float(ds.sma200_above_m[ti, si]) > 0.5 if si >= 0 else True
             s50_ok = float(ds.sma50_above_m[ti, si]) > 0.5 if si >= 0 else True
+            s20_ok = float(ds.sma20_above_m[ti, si]) > 0.5 if si >= 0 else True
+            _, active_dma = runner_stage_rules(lot.entry_price, lot.stop, lot.max_high_seen, w)
+            dma_ok = (
+                (s20_ok and s50_ok and s200_ok)
+                if active_dma == 20
+                else ((s50_ok and s200_ok) if active_dma == 50 else s200_ok)
+            )
             cp = bmap[lot.symbol].close if lot.symbol in bmap else lot.last_price
             rk = rank_map.get(lot.symbol, 999_999)
-            if is_rebal and vn == "V1" and (rk > w.hold_rank_buffer or not s200_ok):
-                broker.schedule_exit(oid, reason="RANK_BUFFER_EXIT" if rk > w.hold_rank_buffer else "SMA200_BREAK")
+            if is_rebal and vn == "V1" and (rk > w.hold_rank_buffer or not dma_ok):
+                broker.schedule_exit(oid, reason="RANK_BUFFER_EXIT" if rk > w.hold_rank_buffer else f"SMA{active_dma}_BREAK")
                 exiting_notional += cp * lot.qty
             elif is_rebal and vn == "V24" and (not s200_ok or (not s50_ok and cp < lot.entry_price)):
                 broker.schedule_exit(oid, reason="V24_TREND_BREAK")
@@ -1598,10 +1707,11 @@ def run_backtest_v2(
         # 1. Morning/Intraday fills, stops, scheduled exits & zombie-lot cleanup
         broker.step_session(d, btoday, run_id=run_id, ts=session_ts)
 
-        # 2. Daily trailing stop update (activates after +8% gain, trails 18% below peak)
+        # 2. Daily progressive trailing stop update (17% early -> 12% post-Target-1)
         for oid, lot in list(broker.open_lots.items()):
+            eff_tr, _ = runner_stage_rules(lot.entry_price, lot.stop, lot.max_high_seen, w)
             if lot.max_high_seen > lot.entry_price * (1.0 + w.trail_activate_gain_pct):
-                cand_stop = round(lot.max_high_seen * (1.0 - w.trail_drawdown_pct), 2)
+                cand_stop = round(lot.max_high_seen * (1.0 - eff_tr), 2)
                 if cand_stop > lot.stop:
                     broker.trail_stop(oid, cand_stop, run_id=run_id, ts=session_ts)
 

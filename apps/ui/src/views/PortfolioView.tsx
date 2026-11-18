@@ -1,6 +1,6 @@
-import { useCallback, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import { postJson, useApi } from '../api/client';
-import type { Portfolio, PositionRow, TradeEvent } from '../api/types';
+import type { IntradaySyncResult, Portfolio, PositionRow, TradeEvent } from '../api/types';
 import { ApiGate } from '../components/ApiGate';
 import { DataTable, type Column } from '../components/DataTable';
 import { TagChip } from '../components/StateChip';
@@ -9,7 +9,7 @@ import { Term, TermInfo, TermLabel } from '../components/Tooltip';
 import { EquityCurve } from '../charts/EquityCurve';
 import { Kpi } from '../components/ui';
 import type { Mode } from '../lib/theme';
-import { EM_DASH, count, inr, isNum, pctFrac, price, signedInr, signedPctFrac, stamp, text } from '../lib/format';
+import { EM_DASH, count, inr, isNum, num, pctFrac, price, signedInr, signedPctFrac, stamp, text } from '../lib/format';
 
 const BASE_COLUMNS: Column<PositionRow>[] = [
   {
@@ -52,8 +52,27 @@ const BASE_COLUMNS: Column<PositionRow>[] = [
     align: 'right',
     sortable: true,
     value: (r) => r.target,
-    render: (r) => price(r.target),
+    render: (r) => (
+      <span className="inline-flex flex-col items-end leading-tight">
+        <span>{price(r.target)}</span>
+        {r.trailing_runner && (
+          <span className="text-[10px] text-muted">
+            trail {isNum(r.trail_pct) ? `${Math.round(r.trail_pct * 100)}%` : '17%'}
+            {isNum(r.dma_floor) ? ` · ${r.dma_floor}d` : ''}
+          </span>
+        )}
+      </span>
+    ),
     term: 'target',
+  },
+  {
+    key: 'rr',
+    header: 'R:R',
+    align: 'right',
+    sortable: true,
+    value: (r) => r.rr,
+    render: (r) => num(r.rr),
+    term: 'R:R',
   },
   {
     key: 'pnl',
@@ -207,6 +226,51 @@ export function PortfolioView({
   const drawdown = p?.drawdown_pct;
 
   const [closingSymbols, setClosingSymbols] = useState<Set<string>>(new Set());
+  const [syncingLive, setSyncingLive] = useState(false);
+  const [liveNote, setLiveNote] = useState<string | null>(null);
+
+  const handleSyncLive = useCallback(async () => {
+    setSyncingLive(true);
+    try {
+      const res = await postJson<IntradaySyncResult>('/api/portfolio/sync-live', {});
+      const qCount = res.quotes_fetched ?? 0;
+      const trailed = res.trailed?.length ?? 0;
+      const closed = res.closed?.length ?? 0;
+      const sources = Array.from(
+        new Set(Object.values(res.quotes ?? {}).map((q) => (q.source === 'google_finance' ? 'Google' : 'Yahoo 15m'))),
+      );
+      const srcLabel = sources.length > 0 ? ` (${sources.join('/')})` : '';
+      const extras = [
+        trailed > 0 ? `${trailed} stop${trailed === 1 ? '' : 's'} trailed` : '',
+        closed > 0 ? `${closed} closed` : '',
+      ].filter(Boolean);
+      setLiveNote(
+        qCount > 0
+          ? `Live synced ${qCount}${srcLabel}${extras.length ? ` · ${extras.join(' · ')}` : ''}`
+          : (res.reason ?? 'No open positions to sync'),
+      );
+      onRefresh?.();
+    } catch (err) {
+      setLiveNote(`Live sync failed: ${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      setSyncingLive(false);
+    }
+  }, [onRefresh]);
+
+  // Auto-sync every 15 minutes during NSE trading hours (Mon-Fri 09:15..15:45 IST)
+  useEffect(() => {
+    if (positions.length === 0) return;
+    const id = window.setInterval(() => {
+      const istStr = new Date().toLocaleString('en-US', { timeZone: 'Asia/Kolkata' });
+      const ist = new Date(istStr);
+      const day = ist.getDay();
+      const mins = ist.getHours() * 60 + ist.getMinutes();
+      if (day >= 1 && day <= 5 && mins >= 9 * 60 + 15 && mins <= 15 * 60 + 45) {
+        void handleSyncLive();
+      }
+    }, 15 * 60 * 1000);
+    return () => window.clearInterval(id);
+  }, [positions.length, handleSyncLive]);
 
   const handleClosePosition = useCallback(
     async (symbol: string) => {
@@ -333,6 +397,19 @@ export function PortfolioView({
         <Panel
           title="Positions"
           subtitle={`${count(positions.length)} held · quantity here is shares you actually own`}
+          right={
+            <div className="flex flex-wrap items-center gap-2">
+              {liveNote && <span className="text-[11px] text-muted">{liveNote}</span>}
+              <button
+                type="button"
+                disabled={syncingLive || positions.length === 0}
+                onClick={handleSyncLive}
+                className="rounded border border-accent/50 bg-accent/10 px-2.5 py-1 text-[11.5px] font-medium text-accent-ink hover:bg-accent/20 disabled:opacity-50"
+              >
+                {syncingLive ? 'Syncing 15m…' : 'Sync live prices (15m)'}
+              </button>
+            </div>
+          }
           bodyClassName="p-0"
         >
           <DataTable

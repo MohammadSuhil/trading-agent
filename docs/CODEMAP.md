@@ -165,6 +165,17 @@ Polite HTTP client.
   - `get_bytes(self, url: str, *, subdir: str='misc', reuse: bool=True, archive: bool=True, headers: dict[str, str] | None=None, allow_404: bool=False) -> bytes |...` -- Fetch `url`, archiving the body. Returns None on an allowed 404.
   - `close(self) -> None`
 
+### `packages/datafeed/src/ta_datafeed/intraday.py`
+
+Free live & 15-minute intraday NSE quotes for active positions.
+
+- `class IntradayBar` -- One intraday OHLCV candle timestamped in UTC.
+- `class IntradayQuote` -- Live intraday snapshot + intraday candle series for one NSE equity.
+- `fetch_yahoo_intraday(symbol: str, *, interval: str='15m', raw_root: Path | str='data/raw', timeout: float=10.0, client: httpx.Client | None=None) -> Intraday...` -- Fetch 15m intraday candles + live quote from Yahoo Finance (`query2` -> `query1`).
+- `fetch_google_intraday(symbol: str, *, raw_root: Path | str='data/raw', timeout: float=10.0, client: httpx.Client | None=None) -> IntradayQuote` -- Fallback live NSE quote fetcher using Google Finance.
+- `fetch_live_quotes(symbols: Sequence[str], *, interval: str='15m', raw_root: Path | str='data/raw', timeout: float=10.0) -> dict[str, IntradayQuote]` -- Fetch intraday quotes for `symbols`: Yahoo 15m primary, Google Finance fallback.
+- `bars_to_clickhouse_df(quotes: Sequence[IntradayQuote]) -> pl.DataFrame` -- Convert fetched intraday bars into `md.bars_1m` schema.
+
 ### `packages/datafeed/src/ta_datafeed/parse/constituents.py`
 
 Parser for niftyindices.com constituent CSVs.
@@ -277,6 +288,8 @@ P(target hit), P(stop hit), P(time-stop) -- the most dangerous numbers here.
 
 V2 Challenger Strategy (ADR-0007): Sortino Risk-Adjusted Momentum with Monthly Rank-Buffer.
 
+- `runner_stage_rules(entry: float, cur_stop: float, peak_price: float, w: ChallengerWeights) -> tuple[float, int]` -- Return `(effective_trail_pct, active_dma_window)` for a POSITIONAL runner.
+- `realistic_display_target(ref_price: float, stop: float, horizon: str, *, entry_hi: float=0.0, atr: float=0.0) -> float` -- Compute a realistic UI/plan milestone target while backend runners keep 5x ceiling.
 - `compute_multivariant_bonus(res_mom_63: float, er_63: float, sym_barrier_edge: float, up_dn_vol_20: float) -> float` -- Additive orthogonal meta-voter composite bonus over Sortino baseline rank.
 - `monthly_rebalance_dates(sessions: Sequence[date]) -> set[date]` -- Return the first observed session of each `(year, month)` across sorted sessions.
 - `score_universe_v2(day_panel: pl.DataFrame, *, tradeable: set[str] | None=None, cfg: RiskConfig=DEFAULT, weights: ChallengerWeights | None=None, use_pit_liqui...` -- Cross-sectional Sortino-momentum ranking with hard liquidity/price gates.
@@ -298,6 +311,14 @@ Vectorised price/volume factors.
 
 - `add_price_factors(df: pl.DataFrame) -> pl.DataFrame` -- Add the standard factor set (~70 strictly-trailing factors).
 
+### `packages/quant/src/ta_quant/intraday.py`
+
+Intraday 15-minute position monitor for active open positions.
+
+- `is_nse_market_hours(now_utc: datetime | None=None) -> bool` -- True when `now_utc` falls within Mon-Fri 09:15..15:45 IST.
+- `step_intraday_book(ch: GuardedClient, quotes: dict[str, IntradayQuote], *, now_utc: datetime | None=None, run_id: str | None=None) -> dict[str, Any]` -- Advance open positions against live 15-minute quotes & candles.
+- `sync_intraday_positions(ch: GuardedClient | None=None, *, force: bool=False, interval: str='15m', raw_root: str='data/raw', now_utc: datetime | None=None) ->...` -- Fetch free live 15m data for active open positions and step the paper book.
+
 ### `packages/quant/src/ta_quant/nightly.py`
 
 Database I/O for the nightly run. The pipeline itself stays pure.
@@ -308,7 +329,8 @@ Database I/O for the nightly run. The pipeline itself stays pure.
 - `current_portfolio(ch: GuardedClient, *, equity: float=500000.0) -> Portfolio` -- Rebuild the open book. Empty on a fresh install, which is the honest
 - `benchmark_return(ch: GuardedClient, a: AsOf, start: date, end: date) -> float | None` -- Benchmark return over a backtest's dates, measured like the strategy's.
 - `load_index_regime(ch: GuardedClient, d: date, a: AsOf) -> pl.DataFrame` -- Regime series for the live arm, from index bars knowable at `a` (PIT).
-- `execute_nightly(d: date | None=None, *, equity: float=500000.0, replay: bool=False) -> RunResult` -- Run tonight's screen.
+- `pending_sessions(ch: GuardedClient, latest_d: date) -> list[date]` -- Return ingested market sessions after the last completed nightly run up to `latest_d`.
+- `execute_nightly(d: date | None=None, *, equity: float=500000.0, replay: bool=False) -> RunResult` -- Run tonight's screen (and backfill any prior missed/failed sessions first).
 - `resolve_past_recommendations(ch: GuardedClient, bars: pl.DataFrame, d: date, as_of: datetime) -> int` -- Evaluate past BUY and WATCH recommendations against historical paths to record outcomes.
 - `step_paper_book(ch: GuardedClient, res: RunResult, bars: pl.DataFrame, *, auto_buy: bool=True) -> None` -- Advance the paper trading book: mark MTM, resolve exits on daily bars,
 - `persist(ch: GuardedClient, res: RunResult) -> dict[str, int]` -- Write the run's outputs. Each table is independent, so one failure does
@@ -505,6 +527,7 @@ FastAPI read model for the dashboard.
 - `GET /api/recommendations recommendations() -> dict`
 - `GET /api/rejections rejections() -> dict`
 - `GET /api/portfolio portfolio() -> dict`
+- `POST /api/portfolio/sync-live sync_live_portfolio() -> dict` -- Fetch free live / 15m intraday prices (Yahoo -> Google fallback) for open positions.
 - `POST /api/paper/buy paper_buy(body: dict) -> dict` -- Execute a manual paper BUY order.
 - `POST /api/paper/close paper_close(body: dict) -> dict` -- Execute a manual paper exit / close order.
 - `GET /api/backtest backtest(sessions: int | None=None) -> dict` -- The stored backtest for one window -- the last run of THAT window.
@@ -536,5 +559,6 @@ Run the API on BOTH loopback addresses: 127.0.0.1 and ::1.
 - `cmd_screen(a: argparse.Namespace) -> int` -- Run tonight's screen and print the cards.
 - `cmd_calendar(a: argparse.Namespace) -> int` -- Sessions actually OBSERVED in the store for a month.
 - `cmd_backtest(a: argparse.Namespace) -> int` -- Run historical backtest simulation over recent sessions.
+- `cmd_intraday(a: argparse.Namespace) -> int` -- Poll free live / 15-minute prices (Yahoo -> Google fallback) for open positions.
 - `cmd_status(a: argparse.Namespace) -> int`
 - `main(argv: list[str] | None=None) -> int`

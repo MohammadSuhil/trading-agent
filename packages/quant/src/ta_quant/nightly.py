@@ -302,49 +302,112 @@ def _persist_regime(ch: GuardedClient, series: pl.DataFrame, d: date, a: AsOf) -
         log.warning("could not persist regime: %s", e)
 
 
+def _execute_single_session(
+    ch: GuardedClient,
+    day: date,
+    *,
+    equity: float = 500_000.0,
+    replay: bool = False,
+) -> RunResult:
+    a = as_of_for(day) if replay else AsOf(datetime.now(UTC))
+    bars, members = load_panel_inputs(ch, day, a=a)
+    log.info("as_of=%s bars=%d members=%d session=%s",
+             a.sql(), bars.height, members.height, day)
+    pf = current_portfolio(ch, equity=equity)
+    surv_syms, _ = load_surveillance_symbols(ch, day, a)
+    n_sessions = int(bars["d"].n_unique()) if not bars.is_empty() else 0
+    cfg = (
+        replace(DEFAULT, min_listed_sessions=max(20, int(n_sessions * 0.9)))
+        if 0 < n_sessions < DEFAULT.min_listed_sessions
+        else DEFAULT
+    )
+    index_regime = load_index_regime(ch, day, a)
+    res = run_nightly(
+        bars,
+        members,
+        d=day,
+        portfolio=pf,
+        cfg=cfg,
+        as_of=a.ts,
+        surveillance_symbols=surv_syms,
+        index_regime=index_regime,
+        entry_block=LIVE_ENTRY_BLOCK,
+        strategy_version=LIVE_STRATEGY_VERSION if not replay else "v1",
+    )
+    persist(ch, res)
+    if not replay:
+        _persist_regime(ch, index_regime, day, a)
+    try:
+        step_paper_book(ch, res, bars, auto_buy=True)
+    except Exception as e:  # noqa: BLE001
+        log.error("step_paper_book failed: %s", e)
+    return res
+
+
+def pending_sessions(ch: GuardedClient, latest_d: date) -> list[date]:
+    """Return ingested market sessions after the last completed nightly run up to `latest_d`.
+
+    Only catches up sessions chronologically forward from `max(d)` in
+    `ev.recommendations` (`max_d < d <= latest_d`, or `[latest_d]` when `latest_d`
+    already ran) so historical gaps earlier than already-opened live positions
+    are never executed out-of-order against today's book.
+    """
+    try:
+        rec_span_df = ch.query_df(
+            "SELECT min(d) AS min_d, max(d) AS max_d FROM ev.recommendations "
+            "WHERE knowledge_time <= '2099-01-01 00:00:00'"
+        )
+        has_recs = (
+            not rec_span_df.is_empty()
+            and rec_span_df["max_d"][0] is not None
+            and rec_span_df["max_d"][0] > date(1970, 1, 2)
+        )
+        if not has_recs:
+            return [latest_d]
+
+        max_rec_d = rec_span_df["max_d"][0]
+        if max_rec_d >= latest_d:
+            return [latest_d]
+
+        floor_d = max(max_rec_d, latest_d - timedelta(days=30))
+        bar_dates_df = ch.query_df(
+            f"SELECT DISTINCT d FROM md.bars_1d "
+            f"WHERE d > '{floor_d}' AND d <= '{latest_d}' "
+            f"AND knowledge_time <= '2099-01-01 00:00:00' ORDER BY d ASC"
+        )
+        todo = sorted(bar_dates_df["d"].to_list()) if not bar_dates_df.is_empty() else [latest_d]
+        if latest_d not in todo:
+            todo.append(latest_d)
+        return todo
+    except Exception as e:  # noqa: BLE001
+        log.warning("could not determine pending sessions (%s); running %s only", e, latest_d)
+        return [latest_d]
+
+
 def execute_nightly(
     d: date | None = None, *, equity: float = 500_000.0, replay: bool = False
 ) -> RunResult:
-    """Run tonight's screen.
+    """Run tonight's screen (and backfill any prior missed/failed sessions first).
 
     `replay=True` pins the decision instant to the session's own 18:30 IST, so
     a past day is reconstructed with only what was knowable then. The default
-    is a LIVE run, whose decision instant is now.
+    is a LIVE run, whose decision instant is now. When `d is None` and not
+    replaying, any ingested sessions before the latest session that have no
+    recorded run are executed first in chronological order.
     """
     with GuardedClient() as ch:
-        day = d or latest_session(ch)
-        a = as_of_for(day) if replay else AsOf(datetime.now(UTC))
-        bars, members = load_panel_inputs(ch, day, a=a)
-        log.info("as_of=%s bars=%d members=%d session=%s",
-                 a.sql(), bars.height, members.height, day)
-        pf = current_portfolio(ch, equity=equity)
-        surv_syms, _ = load_surveillance_symbols(ch, day, a)
-        n_sessions = int(bars["d"].n_unique()) if not bars.is_empty() else 0
-        cfg = (
-            replace(DEFAULT, min_listed_sessions=max(20, int(n_sessions * 0.9)))
-            if 0 < n_sessions < DEFAULT.min_listed_sessions
-            else DEFAULT
+        target_day = d or latest_session(ch)
+        sessions_to_run = (
+            [target_day]
+            if (d is not None or replay)
+            else pending_sessions(ch, target_day)
         )
-        index_regime = load_index_regime(ch, day, a)
-        res = run_nightly(
-            bars,
-            members,
-            d=day,
-            portfolio=pf,
-            cfg=cfg,
-            as_of=a.ts,
-            surveillance_symbols=surv_syms,
-            index_regime=index_regime,
-            entry_block=LIVE_ENTRY_BLOCK,
-            strategy_version=LIVE_STRATEGY_VERSION if not replay else "v1",
-        )
-        persist(ch, res)
-        if not replay:
-            _persist_regime(ch, index_regime, day, a)
-        try:
-            step_paper_book(ch, res, bars, auto_buy=True)
-        except Exception as e:  # noqa: BLE001
-            log.error("step_paper_book failed: %s", e)
+        res: RunResult | None = None
+        for session_d in sessions_to_run:
+            if session_d != target_day:
+                log.info("backfilling missed nightly session %s before %s", session_d, target_day)
+            res = _execute_single_session(ch, session_d, equity=equity, replay=replay)
+        assert res is not None
         return res
 
 
@@ -560,66 +623,92 @@ def step_paper_book(
         else {}
     )
 
-    # Step 1: Mark-to-market & Stop/Target exits on res.d
+    # Step 1: Mark-to-market & Stop/Target exits across any unresolved sessions (opened < d <= res.d)
     exited_symbols: set[str] = set()
     for pos in open_pos:
         symbol = str(pos["symbol"])
-        bars_today = bars.filter((pl.col("d") == res.d) & (pl.col("symbol") == symbol))
-        if bars_today.is_empty():
-            continue
-        bar = bars_today.to_dicts()[0]
-        bar_low = float(bar["low"])
-        bar_high = float(bar["high"])
-        bar_close = float(bar["close"])
-        pos_stop = float(pos["stop"])
-        pos_target = float(pos.get("target") or 0.0)
-        pos_entry = float(pos["entry"])
-        pos_qty = int(pos["qty"])
-        rec = rec_map.get(symbol)
-
         opened_d = (
             pos["opened"]
             if isinstance(pos["opened"], date)
             else datetime.strptime(str(pos["opened"]), "%Y-%m-%d").date()
         )
-        holding_days = (res.d - opened_d).days
+        pos_bars = (
+            bars.filter(
+                (pl.col("symbol") == symbol)
+                & (pl.col("d") > opened_d)
+                & (pl.col("d") <= res.d)
+            )
+            .sort("d")
+        )
+        if pos_bars.is_empty():
+            continue
 
-        exited = False
-        exit_price = 0.0
-        barrier_hit = ""
-
+        pos_stop = float(pos["stop"])
+        pos_target = float(pos.get("target") or 0.0)
+        pos_entry = float(pos["entry"])
+        pos_qty = int(pos["qty"])
+        rec = rec_map.get(symbol)
         pos_horizon = str(pos.get("horizon") or "SWING")
         max_cal_days = 365 if pos_horizon == "POSITIONAL" else (2 if pos_horizon == "INTRADAY" else 14)
 
-        # Same-bar precedence: stop first (pessimistic, Invariant I-14)
-        if bar_low <= pos_stop:
-            exited = True
-            exit_price = pos_stop
-            barrier_hit = "DOWN"
-        elif pos_target > 0 and bar_high >= pos_target:
-            exited = True
-            exit_price = pos_target
-            barrier_hit = "UP"
-        elif rec and rec.get("action") == "SELL":
-            exited = True
-            exit_price = bar_close
-            afford_note = str(rec.get("afford_note") or "")
-            if "TIME_STOP" in afford_note:
-                barrier_hit = "VERTICAL"
-            elif "TARGET_REACHED" in afford_note:
-                barrier_hit = "UP"
-            elif "ROTATE" in afford_note:
-                barrier_hit = "ROTATE"
-            elif "STOP_DISCIPLINE" in afford_note:
+        exited = False
+        exit_price = 0.0
+        exit_d = res.d
+        barrier_hit = ""
+        exit_note = ""
+        last_close = float(pos["last"])
+
+        for bar in pos_bars.to_dicts():
+            bar_d = bar["d"] if isinstance(bar["d"], date) else datetime.strptime(str(bar["d"]), "%Y-%m-%d").date()
+            bar_low = float(bar["low"])
+            bar_high = float(bar["high"])
+            bar_close = float(bar["close"])
+            last_close = bar_close
+            holding_days = (bar_d - opened_d).days
+
+            # Same-bar precedence: stop first (pessimistic, Invariant I-14)
+            if bar_low <= pos_stop:
+                exited = True
+                exit_price = pos_stop
+                exit_d = bar_d
                 barrier_hit = "DOWN"
-            elif "TREND_REVERSAL" in afford_note:
-                barrier_hit = "SIGNAL_SELL"
-            else:
-                barrier_hit = "SIGNAL_SELL"
-        elif holding_days >= max_cal_days:
-            exited = True
-            exit_price = bar_close
-            barrier_hit = "VERTICAL"
+                exit_note = f"stop hit on {bar_d}: day low {bar_low} <= stop {pos_stop}, filled at stop"
+                break
+            elif pos_target > 0 and bar_high >= pos_target:
+                exited = True
+                exit_price = pos_target
+                exit_d = bar_d
+                barrier_hit = "UP"
+                exit_note = f"target hit on {bar_d}: day high {bar_high} >= target {pos_target}, filled at target"
+                break
+            elif bar_d == res.d and rec and rec.get("action") == "SELL":
+                exited = True
+                exit_price = bar_close
+                exit_d = bar_d
+                afford_note = str(rec.get("afford_note") or "")
+                exit_note = f"auto-exit at close on recommendation: {afford_note or 'SELL'}"
+                # No TARGET_REACHED -> UP mapping: had the target been touched the
+                # branch above would have fired. A close-out at the close is a
+                # signal exit, and labelling it UP told the learning loop (and the
+                # UI) that a barrier was hit when it was not.
+                if "TIME_STOP" in afford_note:
+                    barrier_hit = "VERTICAL"
+                elif "ROTATE" in afford_note:
+                    barrier_hit = "ROTATE"
+                elif "STOP_DISCIPLINE" in afford_note:
+                    barrier_hit = "DOWN"
+                elif "TREND_REVERSAL" in afford_note:
+                    barrier_hit = "SIGNAL_SELL"
+                else:
+                    barrier_hit = "SIGNAL_SELL"
+                break
+            elif holding_days >= max_cal_days:
+                exited = True
+                exit_price = bar_close
+                exit_d = bar_d
+                barrier_hit = "VERTICAL"
+                exit_note = f"time stop on {bar_d}: held {holding_days} days (limit {max_cal_days}), filled at close"
+                break
 
         if exited:
             costs = compute_costs(pos_entry * pos_qty, exit_price * pos_qty, ProductType.DELIVERY).total
@@ -658,17 +747,16 @@ def step_paper_book(
 
             risk_unit = (pos_entry - pos_stop) if (pos_entry - pos_stop) > 0 else 1.0
             r_multiple = round((exit_price - pos_entry) / risk_unit, 4)
-            opened_d = pos["opened"] if isinstance(pos["opened"], date) else datetime.strptime(str(pos["opened"]), "%Y-%m-%d").date()
-            holding_days = (res.d - opened_d).days
+            holding_days = (exit_d - opened_d).days
 
             outcome_df = pl.DataFrame([{
-                "rec_id": f"P-{symbol}-{res.d}",
+                "rec_id": f"P-{symbol}-{exit_d}",
                 "symbol": symbol,
                 "arm": "DETERMINISTIC",
                 "horizon": str(pos.get("horizon") or "SWING"),
                 "entry_date": opened_d,
                 "entry_price": pos_entry,
-                "exit_date": res.d,
+                "exit_date": exit_d,
                 "exit_price": exit_price,
                 "barrier_hit": barrier_hit,
                 "r_multiple": r_multiple,
@@ -714,7 +802,7 @@ def step_paper_book(
                 run_id=res.run_id,
                 kind=EventKind.EXIT_FILL,
                 payload={
-                    "d": str(res.d),
+                    "d": str(exit_d),
                     "symbol": symbol,
                     "side": "SELL",
                     "qty": pos_qty,
@@ -723,7 +811,7 @@ def step_paper_book(
                     "cost_rupees": round(costs, 2),
                     "pnl_rupees": pnl_rupees,
                     "barrier_hit": barrier_hit,
-                    "note": f"paper position closed on {barrier_hit}",
+                    "note": exit_note,
                 },
                 prev_hash=curr_prev_hash,
             )
@@ -755,21 +843,21 @@ def step_paper_book(
                     curr_prev_hash = event.hash
                     effective_stop = rec_stop
 
-            if bar_close != float(pos["last"]) or effective_stop != pos_stop:
+            if last_close != float(pos["last"]) or effective_stop != pos_stop:
                 pos_update_df = pl.DataFrame([{
                     "as_of": res.as_of,
                     "symbol": symbol,
                     "industry": str(pos.get("industry") or ""),
                     "qty": pos_qty,
                     "entry": pos_entry,
-                    "last": bar_close,
+                    "last": last_close,
                     "stop": effective_stop,
                     "target": pos_target,
                     "opened": pos["opened"],
                     "horizon": str(pos.get("horizon") or "SWING"),
                     "sleeve": str(pos.get("sleeve") or "MOMENTUM_BREAKOUT"),
                     "status": "OPEN",
-                    "pnl": round((bar_close - pos_entry) * pos_qty, 2),
+                    "pnl": round((last_close - pos_entry) * pos_qty, 2),
                 }], schema={
                     "as_of": pl.Datetime("ms", "UTC"),
                     "symbol": pl.Utf8,
@@ -805,8 +893,6 @@ def step_paper_book(
                 afford_note = str(rec.get("afford_note") or "")
                 if "TIME_STOP" in afford_note:
                     barrier_hit = "VERTICAL"
-                elif "TARGET_REACHED" in afford_note:
-                    barrier_hit = "UP"
                 elif "ROTATE" in afford_note:
                     barrier_hit = "ROTATE"
                 elif "STOP_DISCIPLINE" in afford_note:
@@ -1027,7 +1113,16 @@ def step_paper_book(
             entry_price = round((float(rec["entry_lo"]) + float(rec["entry_hi"])) / 2.0, 2)
             qty = int(rec["qty"])
             stop = float(rec["stop"])
-            target = float(rec.get("target") or 0.0)
+            rec_horizon = str(rec.get("horizon") or "SWING")
+            card_target = float(rec.get("target") or 0.0)
+            # POSITIONAL trades keep the weights runner ceiling (5x) in ev.positions
+            # so EOD and intraday monitors trail with the 12% stop instead of capping
+            # winners at the UI's first structural milestone.
+            exec_target = (
+                round(entry_price * w_mv.target_multiple, 2)
+                if rec_horizon == "POSITIONAL"
+                else card_target
+            )
             notional = round(qty * entry_price, 2)
             trade_risk_rs = max(0.0, (entry_price - stop) * qty)
             if (
@@ -1045,9 +1140,9 @@ def step_paper_book(
                 "entry": entry_price,
                 "last": entry_price,
                 "stop": stop,
-                "target": target,
+                "target": exec_target,
                 "opened": res.d,
-                "horizon": str(rec.get("horizon") or "SWING"),
+                "horizon": rec_horizon,
                 "sleeve": str(rec.get("sleeve") or "MOMENTUM_BREAKOUT"),
                 "status": "OPEN",
                 "pnl": 0.0,
@@ -1081,7 +1176,8 @@ def step_paper_book(
                     "price": entry_price,
                     "notional": notional,
                     "stop": stop,
-                    "target": target,
+                    "target": card_target,
+                    "exec_target": exec_target,
                     "note": f"auto-executed BUY ({rec.get('afford_note') or 'MetaVoter 4-Tier Risk'})",
                 },
                 prev_hash=curr_prev_hash,

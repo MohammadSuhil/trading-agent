@@ -369,6 +369,9 @@ export function RecommendationCard({
           </Field>
           <Field label="Target" term="target" size={dense ? 'sm' : 'lg'} tone="pos" glyph="▲">
             {price(r.target)}
+            {r.horizon === 'POSITIONAL' && (
+              <span className="ml-1.5 text-[10.5px] font-normal text-muted">(17%→12% trail)</span>
+            )}
           </Field>
         </div>
 
