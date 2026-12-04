@@ -148,6 +148,11 @@ class Position:
     opened: date
     target: float = 0.0
     horizon: str = "SWING"
+    # v2 MetaVoter variant ("V1".."V5"; "" = unknown/legacy). Exits, trailing rules,
+    # risk caps and holding limits are variant-specific, so the live book must carry
+    # what the backtest carries in `lot_var` or the two silently diverge.
+    sleeve: str = ""
+    variant: str = ""
 
     @property
     def notional(self) -> float:

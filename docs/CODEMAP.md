@@ -292,6 +292,16 @@ V2 Challenger Strategy (ADR-0007): Sortino Risk-Adjusted Momentum with Monthly R
 - `realistic_display_target(ref_price: float, stop: float, horizon: str, *, entry_hi: float=0.0, atr: float=0.0) -> float` -- Compute a realistic UI/plan milestone target while backend runners keep 5x ceiling.
 - `compute_multivariant_bonus(res_mom_63: float, er_63: float, sym_barrier_edge: float, up_dn_vol_20: float) -> float` -- Additive orthogonal meta-voter composite bonus over Sortino baseline rank.
 - `monthly_rebalance_dates(sessions: Sequence[date]) -> set[date]` -- Return the first observed session of each `(year, month)` across sorted sessions.
+- `tactical_session_dates(sessions: Sequence[date]) -> set[date]` -- Return the first observed session of each ISO half-week (Mon-Wed, Thu-Sun) -- the tactical cadence.
+- `is_tactical_session(d: date, prev_session: date | None) -> bool` -- True when `d` opens a new half-week bucket relative to the prior observed session.
+- `cadence_week_index(d: date) -> int` -- Whole weeks since a fixed Monday epoch -- a window-independent sub-cadence key.
+- `variant_of(sleeve: str, reasons: Sequence[str] | None=None) -> str` -- Recover the MetaVoter variant of a live position from what is persisted.
+- `v1_stop_pct(natr: float) -> float` -- V1 initial stop distance: 2.8 x NATR clamped to [6.2%, 12%].
+- `tactical_stop_pct(variant: str) -> float` -- Tactical initial stop: 6% for the swing variants (V3/V5), 7.5% for V2/V4.
+- `min_entry_notional(variant: str) -> float` -- Position floor for a new lot of `variant` -- V1 Rs 25k, every tactical variant Rs 20k.
+- `max_trade_risk_rupees(variant: str, equity: float) -> float` -- Per-trade principal-risk budget in rupees for a new `variant` lot.
+- `max_slot_notional(variant: str, equity: float) -> float` -- Upper bound on a new lot's notional before the risk budget is applied.
+- `variant_may_enter(variant: str, d: date, *, is_rebalance: bool, is_tactical: bool) -> bool` -- Calendar cadence gate for a new entry, identical in backtest and live.
 - `score_universe_v2(day_panel: pl.DataFrame, *, tradeable: set[str] | None=None, cfg: RiskConfig=DEFAULT, weights: ChallengerWeights | None=None, use_pit_liqui...` -- Cross-sectional Sortino-momentum ranking with hard liquidity/price gates.
 - `screen_session_v2(day_panel: pl.DataFrame, *, d: date, portfolio: Portfolio, is_rebalance_day: bool=True, tradeable: set[str] | None=None, use_pit_liquidity:...` -- Produce live recommendation cards matching `pipeline.run_nightly` schema.
 - `run_backtest_v2(bars: pl.DataFrame, members: pl.DataFrame, *, start_date: date | None=None, end_date: date | None=None, initial_equity: float=500000.0, arm: ...` -- Execute v2 MetaVoter + 4-Tier Risk Engine backtest via `PaperBroker`.
@@ -325,8 +335,17 @@ Database I/O for the nightly run. The pipeline itself stays pure.
 
 - `as_of_for(d: date) -> AsOf` -- The decision instant for a REPLAY of session `d`: 18:30 IST, in UTC.
 - `latest_session(ch: GuardedClient) -> date` -- Most recent session present in the store.
+- `anchor_load_start(start: date) -> date` -- Floor the first loaded bar to the first day of its calendar quarter.
 - `load_panel_inputs(ch: GuardedClient, d: date, *, a: AsOf, lookback: int=LOOKBACK_SESSIONS) -> tuple[pl.DataFrame, pl.DataFrame]` -- Bars and dated index membership, both PIT-bounded at `a`.
-- `current_portfolio(ch: GuardedClient, *, equity: float=500000.0) -> Portfolio` -- Rebuild the open book. Empty on a fresh install, which is the honest
+- `load_entry_reasons(ch: GuardedClient, a: AsOf, keys: Iterable[tuple[str, date]]) -> dict[tuple[str, date], list[str]]` -- Reason codes of the BUY card that opened each `(symbol, opened)` lot.
+- `current_portfolio(ch: GuardedClient, *, equity: float=500000.0, as_of: AsOf | None=None) -> Portfolio` -- Rebuild the open book. Empty on a fresh install, which is the honest
+- `is_bear_shock(macro_regime: str | None, breadth_50: float | None) -> bool` -- True when runner trails tighten to `w.bear_shock_winner_trail_pct`.
+- `trail_stop_candidate(*, variant: str, entry: float, cur_stop: float, max_high: float, close: float, w: ChallengerWeights, bear_shock: bool=False) -> float | ...` -- The raised stop for one lot, or None -- the backtest's daily trail, verbatim.
+- `max_hold_sessions(variant: str, w: ChallengerWeights) -> int` -- The backtest's `Order.max_sessions` for a lot of `variant`.
+- `exec_target_multiple(variant: str, w: ChallengerWeights) -> float` -- Execution-target multiple of entry, per variant, as the backtest places it.
+- `effective_exec_target(*, variant: str, horizon: str, entry: float, stored_target: float, w: ChallengerWeights) -> float` -- The target a held lot is actually exited at, identically at EOD and intraday.
+- `heat_ratchet_stops(positions: Sequence[Position], equity: float) -> dict[str, float]` -- TIER-04 principal-heat ratchet: `{symbol: new_stop}` for lots it tightens.
+- `live_macro_state(ch: GuardedClient, a: AsOf, d: date, bars: pl.DataFrame) -> tuple[str | None, float | None]` -- `(macro_regime, breadth_50)` on session `d`, built the way the backtest builds it.
 - `benchmark_return(ch: GuardedClient, a: AsOf, start: date, end: date) -> float | None` -- Benchmark return over a backtest's dates, measured like the strategy's.
 - `load_index_regime(ch: GuardedClient, d: date, a: AsOf) -> pl.DataFrame` -- Regime series for the live arm, from index bars knowable at `a` (PIT).
 - `pending_sessions(ch: GuardedClient, latest_d: date) -> list[date]` -- Return ingested market sessions after the last completed nightly run up to `latest_d`.
@@ -423,6 +442,7 @@ Domain primitives for order placement, bar observation, fills, and open position
 PaperBroker and deterministic fill simulation.
 
 - `apply_costs(buy_turnover: float, sell_turnover: float, product: ProductType=ProductType.DELIVERY, *, cfg: CostConfig=DEFAULT_COSTS) -> CostBreakdown` -- Transaction cost computation via ta_core.costs.compute_costs.
+- `stop_exit_price(stop: float, bar_open: float) -> tuple[float, bool]` -- Price a stop-out on a bar that touched `stop`: `(fill_price, gapped)`.
 - `simulate_fill(item: Order | OpenLot, bar: BarData, *, product: ProductType=ProductType.DELIVERY, cfg: CostConfig=DEFAULT_COSTS) -> FillResult` -- Simulate order entry or lot exit against a daily bar.
 - `class PaperBroker` -- Session-advancing paper trading broker backed by a hash-chained event ledger.
   - `record_manifest(self, manifest: RunManifest) -> LedgerEvent` -- Record the genesis or execution manifest into the event chain.

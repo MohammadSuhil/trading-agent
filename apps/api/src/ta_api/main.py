@@ -548,9 +548,15 @@ def portfolio() -> dict:
             # FROZEN_CONTROL backtest onto the live account as one line -- a
             # simulated -12.7% presented as your money. The UI has an honest
             # "needs 2 sessions" empty state; the backtest lives on /api/backtest.
+            # FINAL: ev.equity_daily is a ReplacingMergeTree keyed (arm, d), and the
+            # intraday monitor and the nightly run both write a row for the same d.
+            # Until a background merge (timing not guaranteed, I-08) both rows are
+            # returned in arbitrary order, so "keep last" could pick the 15:30
+            # last-traded-price mark over the nightly official-close mark. FINAL
+            # resolves to the most recently inserted row at read time.
             eq_df = ch.query_df(
                 "SELECT d, arm, equity, cash, deployed, heat_pct, drawdown AS drawdown_pct "
-                "FROM ev.equity_daily WHERE arm = 'DETERMINISTIC' ORDER BY d ASC LIMIT 1000"
+                "FROM ev.equity_daily FINAL WHERE arm = 'DETERMINISTIC' ORDER BY d ASC LIMIT 1000"
             )
             if not eq_df.is_empty():
                 eq_df = eq_df.unique(subset=["d"], keep="last").sort("d")

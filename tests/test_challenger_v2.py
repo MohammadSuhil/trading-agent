@@ -179,7 +179,8 @@ def test_screen_session_v2_swing_profit_take_is_not_called_target_reached() -> N
 
 def test_screen_session_v2_shifts_from_200dma_to_50dma_and_20dma_after_targets() -> None:
     """Early trade ignores a 50-DMA dip while above 200-DMA; post-Target-1 (+27%)
-    sells on a 50-DMA break; climax (+60%) sells on a 20-DMA break."""
+    sells on a 50-DMA break; climax (+60%) sells on a 20-DMA break. DMA exits are
+    rebalance decisions, as in the backtest (see test_live_v2_parity)."""
     w = load_challenger_weights()
     # 1. Early (+10% gain, entry=1000, close=1100 < sma50=1120, but > sma200=950) -> HOLD
     early = screen_session_v2(
@@ -195,7 +196,7 @@ def test_screen_session_v2_shifts_from_200dma_to_50dma_and_20dma_after_targets()
         _held_panel(close=1220.0, high=1235.0, low=1210.0, sma20=1250.0, sma50=1240.0, sma200=1020.0),
         d=date(2026, 1, 20),
         portfolio=_held_portfolio(entry=1000.0, stop=1120.0, horizon="POSITIONAL"),
-        is_rebalance_day=False, weights=w,
+        is_rebalance_day=True, weights=w,
     ).row(0, named=True)
     assert stage2["action"] == "SELL"
     assert "50-DMA" in stage2["afford_note"]
@@ -205,7 +206,7 @@ def test_screen_session_v2_shifts_from_200dma_to_50dma_and_20dma_after_targets()
         _held_panel(close=1620.0, high=1640.0, low=1600.0, sma20=1650.0, sma50=1500.0, sma200=1200.0),
         d=date(2026, 1, 20),
         portfolio=_held_portfolio(entry=1000.0, stop=1410.0, horizon="POSITIONAL"),
-        is_rebalance_day=False, weights=w,
+        is_rebalance_day=True, weights=w,
     ).row(0, named=True)
     assert stage3["action"] == "SELL"
     assert "20-DMA" in stage3["afford_note"]

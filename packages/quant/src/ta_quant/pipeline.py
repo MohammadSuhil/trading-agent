@@ -526,6 +526,11 @@ def run_nightly(
 
         all_panel_dates = sorted(panel["d"].unique().to_list())
         is_rebal = (d in monthly_rebalance_dates(all_panel_dates)) or (len(portfolio.positions) == 0)
+        # The session before d decides whether d opens a new ISO week (tactical
+        # cadence). Taken from the panel, not d - 1 day: weekends/holidays and NSE's
+        # occasional weekend sessions are whatever the bars say they are.
+        prior_dates = [x for x in all_panel_dates if x < d]
+        prev_session = prior_dates[-1] if prior_dates else None
         day_panel_v2 = panel.filter(pl.col("d") == d)
         use_pit_liq = day_panel_v2.height > 350
 
@@ -556,6 +561,7 @@ def run_nightly(
             block_note=(entry_block.reason if entry_block is not None and entries_blocked else ""),
             max_cards=max_cards,
             run_id=run_id,
+            prev_session=prev_session,
         )
         
         trend_cols = [c for c in (

@@ -3,9 +3,25 @@
 Polls free live / 15m data (Yahoo Finance v8 primary, Google Finance fallback)
 strictly for currently OPEN positions in `ev.positions`. Evaluates post-entry
 15-minute candles chronologically with pessimistic stop-first precedence
-(Invariant I-14), ratchets the 12% trailing stop upward during intraday rallies,
-executes intraday stop/target exits into the hash-chained ledger, and marks open
-positions and `ev.equity_daily` to live market prices.
+(Invariant I-14), ratchets the variant's trailing stop upward during intraday
+rallies, executes intraday stop/target exits into the hash-chained ledger, and
+marks open positions and `ev.equity_daily` to live market prices.
+
+Parity with the backtest (`challenger._run_metavoter_4tier_backtest`): the trail is
+`nightly.trail_stop_candidate` -- the SAME function the EOD book calls -- so a V3/V5
+lot trails 6% off its high and a runner uses the stage trail, here and at EOD alike.
+Three deliberate differences, each because the 15-minute path cannot see what the
+EOD path sees:
+
+* No bear-shock tightening. The macro regime needs the index, India VIX and
+  market-wide breadth on the session's close; none exists mid-session. The EOD run
+  applies it, and stops only rise, so the tighter stop is in force from the next
+  morning -- exactly when the backtest's EOD trail would take effect.
+* No time stop. The PaperBroker fills a time stop at the session CLOSE; the EOD run
+  owns it (`nightly.max_hold_sessions`), so the fill price matches.
+* The peak is the highs of today's post-entry bars, not the lot's whole history
+  (that would need adjusted daily bars, P-05). Earlier peaks were already trailed by
+  the EOD run, so this can only miss a raise, never set a stop above the backtest's.
 """
 from __future__ import annotations
 
@@ -16,6 +32,7 @@ from typing import Any
 from zoneinfo import ZoneInfo
 
 import polars as pl
+from ta_core.asof import AsOf
 from ta_core.costs import compute_costs
 from ta_core.enums import ProductType
 from ta_datafeed.intraday import (
@@ -25,10 +42,16 @@ from ta_datafeed.intraday import (
     fetch_live_quotes,
 )
 from ta_datafeed.store import GuardedClient
+from ta_ledger.broker.paper import stop_exit_price
 from ta_ledger.events import GENESIS_HASH, EventKind, LedgerEvent, events_to_df
 
-from .challenger import runner_stage_rules
-from .nightly import current_portfolio
+from .challenger import TACTICAL_VARIANTS, variant_of
+from .nightly import (
+    current_portfolio,
+    effective_exec_target,
+    load_entry_reasons,
+    trail_stop_candidate,
+)
 from .weights import load_challenger_weights
 
 log = logging.getLogger(__name__)
@@ -146,6 +169,9 @@ def step_intraday_book(
     closed_syms: list[str] = []
     trailed_syms: list[str] = []
     updated_syms: list[str] = []
+    entry_reasons = load_entry_reasons(
+        ch, AsOf(as_of), ((p["symbol"], p["opened"]) for p in open_pos if p["symbol"] in quotes)
+    )
 
     for pos in open_pos:
         symbol = str(pos["symbol"])
@@ -162,13 +188,15 @@ def step_intraday_book(
         pos_sleeve = str(pos.get("sleeve") or "MOMENTUM_BREAKOUT")
         pos_industry = str(pos.get("industry") or "")
         opened_d = _as_date(pos["opened"])
+        variant = variant_of(pos_sleeve, entry_reasons.get((symbol, opened_d)))
 
-        # POSITIONAL trades keep the weights runner ceiling (5x) so intraday
-        # spikes trail with the 12% stop instead of cutting big trends short.
-        exec_target = (
-            max(pos_target, round(pos_entry * w_mv.target_multiple, 2))
-            if pos_horizon == "POSITIONAL"
-            else pos_target
+        # Same execution target the EOD book exits at (V1 runners ride to the 5x
+        # ceiling; V2/V4 and V3/V5 keep their stored 2.2x / 1.35x order targets).
+        # Lifting every POSITIONAL lot to 5x here used to let a V2/V4 lot run past
+        # the target the backtest -- and the EOD book -- would have taken.
+        exec_target = effective_exec_target(
+            variant=variant, horizon=pos_horizon, entry=pos_entry,
+            stored_target=pos_target, w=w_mv,
         )
 
         bars_after = _post_entry_bars(pos, quote)
@@ -177,7 +205,7 @@ def step_intraday_book(
         exit_d = quote.session_date
         barrier_hit = ""
         exit_note = ""
-        active_trail_pct = w_mv.trail_drawdown_pct
+        peak = 0.0
 
         for bar in bars_after:
             bar_ist = bar.ts.astimezone(IST)
@@ -186,34 +214,42 @@ def step_intraday_book(
             # 1. Stop first (Invariant I-14 same-bar pessimism)
             if bar.low <= effective_stop:
                 exited = True
-                exit_price = effective_stop
+                exit_price, gapped = stop_exit_price(effective_stop, bar.open)
                 exit_d = bar_ist.date()
                 barrier_hit = "DOWN"
                 exit_note = (
-                    f"intraday 15m stop hit at {stamp_ist}: "
+                    f"intraday 15m gap through stop at {stamp_ist}: "
+                    f"bar open {bar.open} <= stop {effective_stop}, filled at open"
+                    if gapped
+                    else f"intraday 15m stop hit at {stamp_ist}: "
                     f"bar low {bar.low} <= stop {effective_stop}, filled at stop"
                 )
                 break
 
-            # 2. Hard execution target
+            # 2. Hard execution target (a bar opening above it fills at the open,
+            #    as PaperBroker's GAP_TARGET and the EOD book do)
             if exec_target > 0 and bar.high >= exec_target:
                 exited = True
-                exit_price = exec_target
+                exit_price = max(bar.open, exec_target)
                 exit_d = bar_ist.date()
                 barrier_hit = "UP"
                 exit_note = (
                     f"intraday 15m target hit at {stamp_ist}: "
-                    f"bar high {bar.high} >= target {exec_target}, filled at target"
+                    f"bar high {bar.high} >= target {exec_target}, filled at "
+                    + ("open" if bar.open >= exec_target else "target")
                 )
                 break
 
-            # 3. Progressive intraday trailing stop ratchet (17% early -> 12% post-Target-1)
-            eff_tr, _ = runner_stage_rules(pos_entry, effective_stop, bar.high, w_mv)
-            if bar.high > pos_entry * (1.0 + w_mv.trail_activate_gain_pct):
-                cand_stop = round(bar.high * (1.0 - eff_tr), 2)
-                if cand_stop > effective_stop:
-                    effective_stop = cand_stop
-                    active_trail_pct = eff_tr
+            # 3. Variant trail on the completed bar -- the one rule EOD also uses.
+            #    Raised AFTER this bar's stop test, so it binds from the next bar
+            #    (a stop set on a bar's high cannot have been resting during it).
+            peak = max(peak, bar.high)
+            cand_stop = trail_stop_candidate(
+                variant=variant, entry=pos_entry, cur_stop=effective_stop,
+                max_high=peak, close=bar.close, w=w_mv,
+            )
+            if cand_stop is not None:
+                effective_stop = cand_stop
 
         if exited:
             costs = compute_costs(
@@ -347,8 +383,10 @@ def step_intraday_book(
                     "prev_stop": orig_stop,
                     "new_stop": effective_stop,
                     "source": quote.source,
+                    "variant": variant,
                     "note": (
-                        f"intraday {round(active_trail_pct * 100)}% trailing stop "
+                        f"intraday {variant} "
+                        f"{'tactical 6%' if variant in TACTICAL_VARIANTS else 'runner'} trailing stop "
                         f"raised from {orig_stop} to {effective_stop}"
                     ),
                 },

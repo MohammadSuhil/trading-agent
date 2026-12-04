@@ -143,6 +143,238 @@ def monthly_rebalance_dates(sessions: Sequence[date]) -> set[date]:
     return rebal
 
 
+# Fixed Monday epoch for week-index arithmetic. Any constant Monday works; what matters
+# is that it never moves, so a session's cadence bucket is a property of its *date*
+# and not of its position inside whatever lookback window happens to be loaded.
+_CADENCE_EPOCH_MONDAY = date(2000, 1, 3)
+
+
+def _cadence_bucket(d: date) -> tuple[int, int, int]:
+    """Half-week bucket: (ISO year, ISO week, 0 for Mon-Wed / 1 for Thu-Sun).
+
+    Two buckets per week keeps the tactical rhythm near the old every-4-sessions
+    frequency (~2.5 sessions apart) while staying a pure function of the date.
+
+    >>> from datetime import date
+    >>> _cadence_bucket(date(2026, 11, 18)), _cadence_bucket(date(2026, 11, 19))
+    ((2026, 47, 0), (2026, 47, 1))
+    """
+    iso = d.isocalendar()
+    return (iso[0], iso[1], 1 if d.weekday() >= 3 else 0)
+
+
+def tactical_session_dates(sessions: Sequence[date]) -> set[date]:
+    """Return the first observed session of each ISO half-week (Mon-Wed, Thu-Sun) -- the tactical cadence.
+
+    Replaces the old ``ti % 4 == 0`` rule, where ``ti`` was an index into the loaded
+    lookback window: every new daily bar slid the window forward one session, re-phased
+    every tactical day, and silently rewrote historical backtests. Anchoring to the
+    calendar half-week makes a session's tactical status depend only on the session before
+    it, so live ``screen_session_v2`` and ``_run_metavoter_4tier_backtest`` agree and a
+    past window never shifts when tomorrow's bar lands.
+
+    >>> from datetime import date
+    >>> ds = [date(2026, 11, 13), date(2026, 11, 16), date(2026, 11, 17), date(2026, 11, 19)]
+    >>> sorted(tactical_session_dates(ds)) == [date(2026, 11, 13), date(2026, 11, 16), date(2026, 11, 19)]
+    True
+    >>> tactical_session_dates(ds[1:]) >= {date(2026, 11, 16)}  # window start does not re-phase
+    True
+    """
+    out: set[date] = set()
+    seen: set[tuple[int, int, int]] = set()
+    for d in sorted(sessions):
+        key = _cadence_bucket(d)
+        if key not in seen:
+            out.add(d)
+            seen.add(key)
+    return out
+
+
+def is_tactical_session(d: date, prev_session: date | None) -> bool:
+    """True when `d` opens a new half-week bucket relative to the prior observed session.
+
+    Single-session form of :func:`tactical_session_dates` for the live screener, which
+    knows today and the previous bar but not a whole window.
+
+    >>> from datetime import date
+    >>> is_tactical_session(date(2026, 11, 16), date(2026, 11, 13))
+    True
+    >>> is_tactical_session(date(2026, 11, 18), date(2026, 11, 17))
+    False
+    """
+    if prev_session is None:
+        return True
+    return _cadence_bucket(d) != _cadence_bucket(prev_session)
+
+
+def cadence_week_index(d: date) -> int:
+    """Whole weeks since a fixed Monday epoch -- a window-independent sub-cadence key.
+
+    >>> from datetime import date
+    >>> cadence_week_index(date(2000, 1, 3)), cadence_week_index(date(2000, 1, 10))
+    (0, 1)
+    """
+    return (d - _CADENCE_EPOCH_MONDAY).days // 7
+
+
+TACTICAL_VARIANTS: frozenset[str] = frozenset({"V3", "V5"})
+
+_SLEEVE_TO_VARIANT: dict[str, str] = {
+    "SECTOR_ROTATION": "V4",
+    "MEAN_REVERSION": "V3",
+    "PULLBACK_IN_UPTREND": "V5",
+}
+
+
+def variant_of(sleeve: str, reasons: Sequence[str] | None = None) -> str:
+    """Recover the MetaVoter variant of a live position from what is persisted.
+
+    `ev.positions` stores the sleeve, not the variant, and V1/V2 share
+    MOMENTUM_BREAKOUT; the entry card's reason codes (`V2_*`) disambiguate. Falls back
+    to V1 -- the variant whose rebalance rank/DMA exit is the strictest -- so an
+    unknown legacy lot is never held under looser rules than it was bought with.
+
+    >>> variant_of("MEAN_REVERSION"), variant_of("MOMENTUM_BREAKOUT")
+    ('V3', 'V1')
+    >>> variant_of("MOMENTUM_BREAKOUT", ["MV_ENSEMBLE", "V2_RESIDUAL_HAC"])
+    'V2'
+    """
+    for r in reasons or ():
+        if len(r) >= 3 and r[0] == "V" and r[1] in "12345" and r[2] == "_":
+            return r[:2]
+    return _SLEEVE_TO_VARIANT.get(sleeve, "V1")
+
+
+# ---------------------------------------------------------------------------
+# MetaVoter sizing / gating constants shared by the backtest AND the live screener.
+#
+# These used to be literals inside `_run_metavoter_4tier_backtest` with hand-copied
+# (and already drifted) twins in `screen_session_v2`: live capped tactical risk at
+# 0.85% while the backtest used 0.75%, floored every variant at cfg.min_notional
+# (Rs 50k) while the backtest floored tactical lots at Rs 20k, and required 0.3%
+# industry headroom where the backtest required 0.2%. A live book sized differently
+# from the backtest that justified it is evaluating a strategy nobody tested, so both
+# paths now read the one definition below. Change a number here and both move.
+# ---------------------------------------------------------------------------
+
+V1_MAX_TRADE_RISK_PCT = 0.0098
+"""Per-trade principal risk cap for a V1 (monthly Sortino) entry, fraction of equity."""
+TACTICAL_MAX_TRADE_RISK_PCT = 0.0075
+"""Per-trade principal risk cap for a tactical (V2..V5) entry, fraction of equity."""
+V1_MIN_NOTIONAL = TIERED_DEFAULT.min_notional
+"""V1 position floor (Rs 25k): below it the flat DP charge eats the expected edge."""
+TACTICAL_MIN_NOTIONAL = 20_000.0
+"""Tactical position floor: smaller, tighter-stopped lots, so a lower floor still clears costs."""
+V1_SLOT_NOTIONAL_FLOOR = 35_000.0
+"""Lower bound on the V1 target slot so a shrunken book still buys a cost-viable lot."""
+V1_SLOT_DEPLOY_FRAC = 0.93
+V1_NOMINAL_SLOTS = 9.0
+"""V1 target slot = 93% deployable equity spread over 9 nominal slots."""
+TACTICAL_MAX_SLOT_EQUITY_PCT = 0.095
+"""Tactical lots never exceed 9.5% of equity, whatever the risk budget would allow."""
+MIN_INDUSTRY_RISK_HEADROOM_PCT = 0.002
+"""Skip a candidate when its industry has < 0.2% of equity of risk budget left."""
+MIN_PORTFOLIO_HEAT_HEADROOM_PCT = 0.003
+"""Skip a candidate when the book has < 0.3% of equity of principal heat left."""
+MAX_PAIR_RESIDUAL_CORR = 0.65
+"""Reject a candidate whose 60d residual correlation to any held name is >= this."""
+EXITING_CASH_CREDIT = 0.85
+"""Fraction of to-be-exited notional counted as spendable today (haircut for slippage)."""
+ENTRY_CASH_BUFFER = 1.02
+"""Cash consumed per rupee of entry notional (fill band + costs headroom)."""
+V3_CADENCE_WEEKS = 3
+"""V3 enters only on tactical sessions whose `cadence_week_index` is a multiple of this."""
+OU_EXIT_S_SCORE = 0.45
+"""V3 mean-reversion lot exits once its OU s-score recovers to >= this ..."""
+OU_EXIT_MIN_SESSIONS = 4
+"""... and only after this many sessions held (no same-week round trips)."""
+
+_V24_VARIANTS: frozenset[str] = frozenset({"V2", "V4"})
+
+
+def v1_stop_pct(natr: float) -> float:
+    """V1 initial stop distance: 2.8 x NATR clamped to [6.2%, 12%].
+
+    >>> v1_stop_pct(0.01), round(v1_stop_pct(0.03), 6), v1_stop_pct(0.08)
+    (0.062, 0.084, 0.12)
+    """
+    return min(0.120, max(0.062, 2.8 * natr))
+
+
+def tactical_stop_pct(variant: str) -> float:
+    """Tactical initial stop: 6% for the swing variants (V3/V5), 7.5% for V2/V4.
+
+    >>> tactical_stop_pct("V3"), tactical_stop_pct("V4")
+    (0.06, 0.075)
+    """
+    return 0.060 if variant in TACTICAL_VARIANTS else 0.075
+
+
+def min_entry_notional(variant: str) -> float:
+    """Position floor for a new lot of `variant` -- V1 Rs 25k, every tactical variant Rs 20k.
+
+    >>> min_entry_notional("V1"), min_entry_notional("V3"), min_entry_notional("V2")
+    (25000.0, 20000.0, 20000.0)
+    """
+    return V1_MIN_NOTIONAL if variant == "V1" else TACTICAL_MIN_NOTIONAL
+
+
+def max_trade_risk_rupees(variant: str, equity: float) -> float:
+    """Per-trade principal-risk budget in rupees for a new `variant` lot.
+
+    >>> round(max_trade_risk_rupees("V1", 500_000.0), 2), round(max_trade_risk_rupees("V5", 500_000.0), 2)
+    (4900.0, 3750.0)
+    """
+    pct = V1_MAX_TRADE_RISK_PCT if variant == "V1" else TACTICAL_MAX_TRADE_RISK_PCT
+    return pct * equity
+
+
+def max_slot_notional(variant: str, equity: float) -> float:
+    """Upper bound on a new lot's notional before the risk budget is applied.
+
+    V1 targets an equal 1/9 slot of 93% equity (never below Rs 35k); tactical lots are
+    capped at 9.5% of equity.
+
+    >>> round(max_slot_notional("V1", 500_000.0), 2), max_slot_notional("V1", 300_000.0)
+    (51666.67, 35000.0)
+    >>> round(max_slot_notional("V3", 500_000.0), 2)
+    47500.0
+    """
+    if variant == "V1":
+        return max(V1_SLOT_NOTIONAL_FLOOR, (equity * V1_SLOT_DEPLOY_FRAC) / V1_NOMINAL_SLOTS)
+    return equity * TACTICAL_MAX_SLOT_EQUITY_PCT
+
+
+def variant_may_enter(variant: str, d: date, *, is_rebalance: bool, is_tactical: bool) -> bool:
+    """Calendar cadence gate for a new entry, identical in backtest and live.
+
+    V1 buys only on the monthly rebalance. Tactical variants act on any session the
+    backtest acts on (rebalance or first-of-ISO-week); V3 additionally only every
+    `V3_CADENCE_WEEKS`-th calendar week, keyed by date so the phase never slides with
+    the loaded lookback window.
+
+    >>> from datetime import date
+    >>> mon = date(2026, 11, 16)  # cadence_week_index 1402 -> 1402 % 3 == 1
+    >>> variant_may_enter("V1", mon, is_rebalance=False, is_tactical=True)
+    False
+    >>> variant_may_enter("V2", mon, is_rebalance=False, is_tactical=True)
+    True
+    >>> variant_may_enter("V3", mon, is_rebalance=False, is_tactical=True)
+    False
+    >>> variant_may_enter("V3", date(2026, 11, 30), is_rebalance=False, is_tactical=True)
+    True
+    >>> variant_may_enter("V2", date(2026, 11, 18), is_rebalance=False, is_tactical=False)
+    False
+    """
+    if variant == "V1":
+        return is_rebalance
+    if not (is_rebalance or is_tactical):
+        return False
+    if variant == "V3":
+        return cadence_week_index(d) % V3_CADENCE_WEEKS == 0
+    return True
+
+
 def _ind_val(table: dict[str, dict] | None, industry: str, key: str) -> str:
     if not table:
         return "UNDEFINED"
@@ -268,10 +500,32 @@ def screen_session_v2(
     block_note: str = "",
     max_cards: int = 25,
     run_id: str | None = None,
+    prev_session: date | None = None,
 ) -> pl.DataFrame:
-    """Produce live recommendation cards matching `pipeline.run_nightly` schema."""
+    """Produce live recommendation cards matching `pipeline.run_nightly` schema.
+
+    Mirrors `_run_metavoter_4tier_backtest` session for session -- the backtest is the
+    specification and this is its live projection:
+
+    * **Cadence.** New BUYs only on sessions the backtest acts on: V1 on the monthly
+      rebalance, tactical variants on rebalance or tactical (first-of-ISO-week) sessions,
+      V3 additionally every `V3_CADENCE_WEEKS`-th calendar week (`variant_may_enter`).
+      `prev_session` is the panel session before `d`; `None` means "no prior session"
+      and, like the backtest's first day, counts as tactical. Off-cadence candidates
+      still get a WATCH card (zero size, I-16) saying why.
+    * **Sizing.** Per-variant floors, slot caps and risk budgets come from the shared
+      module constants (`min_entry_notional`, `max_slot_notional`,
+      `max_trade_risk_rupees`), gated sequentially against the growing book (I-10); a
+      lot that sizes below its floor is rejected to WATCH, never rounded up (I-11).
+    * **Exits.** Variant-aware, as the backtest: V1 sells on the rebalance when its rank
+      leaves the hold buffer (RANK_BUFFER_EXIT) or the stage's DMA stack breaks
+      (SMA{20|50|200}_BREAK); V2/V4 on the rebalance when the trend breaks
+      (V24_TREND_BREAK); V3 on any session once its OU s-score has recovered
+      (OU_EXIT, needs an `ou_s` panel column). Stops fire every session on the low.
+    """
     w = weights or load_challenger_weights()
     run_id = run_id or uuid.uuid4().hex[:12]
+    is_tactical_day = is_tactical_session(d, prev_session)
 
     scored = score_universe_v2(
         day_panel,
@@ -316,45 +570,86 @@ def screen_session_v2(
 
         peak_ref = max(close, high, pos.last)
         eff_trail, active_dma = runner_stage_rules(pos.entry, pos.stop, peak_ref, w)
-        if active_dma == 20:
-            active_sma_val = sma20 or sma50 or sma200
-        elif active_dma == 50:
-            active_sma_val = sma50 or sma200
-        else:
-            active_sma_val = sma200
+        vn = pos.variant or variant_of(pos.sleeve)
+
+        # Backtest `sma*_above_m` semantics: close strictly above the average. A stage's
+        # DMA floor requires the whole stack at and above it (20-DMA stage: above 20, 50
+        # and 200). A missing average (0.0) is treated as "not broken" -- a data gap
+        # must not liquidate a position.
+        def _above(sma_val: float, px: float = close) -> bool:
+            return sma_val <= 0 or px > sma_val
+
+        s20_ok, s50_ok, s200_ok = _above(sma20), _above(sma50), _above(sma200)
+        dma_ok = (
+            (s20_ok and s50_ok and s200_ok) if active_dma == 20
+            else ((s50_ok and s200_ok) if active_dma == 50 else s200_ok)
+        )
 
         # Intraday low, not close: the paper book (nightly.step_paper_book)
         # fills the stop on `low <= stop` (I-14). Testing the close here let
         # a card say HOLD for a position the same run then stopped out.
         hit_stop = low <= pos.stop
-        hit_sma = active_sma_val > 0 and close < active_sma_val
-        hit_rank = is_rebalance_day and rk > w.hold_rank_buffer
+        # Rank/DMA and V2/V4 trend exits are *rebalance* decisions in the backtest; an
+        # intra-month DMA dip is ridden out under the trailing stop. Checking them daily
+        # here sold positions the backtest that justified the strategy kept.
+        hit_rank = is_rebalance_day and vn == "V1" and rk > w.hold_rank_buffer
+        hit_sma = is_rebalance_day and vn == "V1" and not dma_ok
+        hit_v24 = (
+            is_rebalance_day and vn in _V24_VARIANTS
+            and (not s200_ok or (not s50_ok and close < pos.entry))
+        )
+        # V3 OU exit: the backtest reads the OU s-score from its ensemble store. The
+        # live panel only carries it if an `ou_s` column is present; otherwise the
+        # swing PROFIT_TAKE proxy below (ret_z_20 >= 0.45) stands in -- a known gap.
+        ou_s = row.get("ou_s")
+        sessions_held = int(np.busday_count(pos.opened, d)) if hasattr(pos.opened, "year") else 0
+        hit_ou = (
+            vn == "V3" and ou_s is not None
+            and sessions_held >= OU_EXIT_MIN_SESSIONS and float(ou_s) >= OU_EXIT_S_SCORE
+        )
         hit_swing_exit = (
             strict_prod
             and pos.horizon == Horizon.SWING.value
-            and ((close >= pos.entry * 1.03 and ret_z20_pos >= 0.45) or hold_days >= 18)
+            and ((ou_s is None and close >= pos.entry * 1.03 and ret_z20_pos >= 0.45) or hold_days >= 18)
         )
-        is_sell = hit_stop or hit_sma or hit_rank or hit_swing_exit
+        is_sell = hit_stop or hit_rank or hit_sma or hit_v24 or hit_ou or hit_swing_exit
 
         if is_sell:
             action = Action.SELL.value
             exiting_notional += pos.qty * close
-            reasons = [ReasonCode.STOP_DISCIPLINE.value if hit_stop else ReasonCode.REGIME_RISK_OFF.value]
+            # Exit codes (RANK_BUFFER_EXIT, SMA50_BREAK, ...) are the backtest's
+            # schedule_exit reasons; they ride in the note, while `reasons` stays on the
+            # closed ReasonCode enum (I-17/I-18). The note's leading keyword
+            # (STOP_DISCIPLINE / TREND_REVERSAL / ROTATE / TIME_STOP) is what
+            # nightly maps to barrier_hit, so keep it first.
             if hit_stop:
+                reasons = [ReasonCode.STOP_DISCIPLINE.value]
                 note = "STOP_DISCIPLINE: price breached stop"
+            elif hit_rank:
+                reasons = [ReasonCode.REGIME_RISK_OFF.value]
+                note = f"ROTATE: RANK_BUFFER_EXIT rank {rk} > {w.hold_rank_buffer} on rebalance"
             elif hit_sma:
-                note = f"TREND_REVERSAL: close broke below {active_dma}-DMA"
-            elif hit_swing_exit:
+                reasons = [ReasonCode.REGIME_RISK_OFF.value]
+                note = f"TREND_REVERSAL: SMA{active_dma}_BREAK close broke below {active_dma}-DMA stack on rebalance"
+            elif hit_v24:
+                reasons = [ReasonCode.REGIME_RISK_OFF.value]
                 note = (
-                    "TIME_STOP: swing holding limit reached"
-                    if hold_days >= 18
-                    # Not the target barrier: the price never had to touch
-                    # pos.target. Calling it TARGET_REACHED made the book
-                    # record barrier_hit=UP for a discretionary close-out.
-                    else "PROFIT_TAKE: up 3%+ from entry and stretched above its 20-day mean"
+                    f"TREND_REVERSAL: V24_TREND_BREAK {vn} "
+                    + ("closed below 200-DMA" if not s200_ok else "below 50-DMA and under entry")
+                    + " on rebalance"
                 )
+            elif hit_ou:
+                reasons = [ReasonCode.REGIME_RISK_OFF.value]
+                note = f"OU_EXIT: s-score {float(ou_s):.2f} >= {OU_EXIT_S_SCORE} after {sessions_held} sessions"
+            elif hold_days >= 18:
+                reasons = [ReasonCode.TIME_STOP.value]
+                note = "TIME_STOP: swing holding limit reached"
             else:
-                note = f"ROTATE: rank {rk} > {w.hold_rank_buffer}"
+                reasons = [ReasonCode.REGIME_RISK_OFF.value]
+                # Not the target barrier: the price never had to touch
+                # pos.target. Calling it TARGET_REACHED made the book
+                # record barrier_hit=UP for a discretionary close-out.
+                note = "PROFIT_TAKE: up 3%+ from entry and stretched above its 20-day mean"
             st = round(pos.stop, 2)
         else:
             action = Action.HOLD.value
@@ -366,16 +661,26 @@ def screen_session_v2(
                 if active_dma < 200
                 else f"above {active_dma}-DMA"
             )
-            if rk <= 10_000:
-                note = f"HOLD: rank #{rk} <= {w.hold_rank_buffer}, {dma_tag}"
-            else:
-                note = f"HOLD: {pos.horizon} position {dma_tag}"
             peak_bar = max(close, high)
-            if peak_bar > pos.entry * (1.0 + w.trail_activate_gain_pct):
-                cand_st = round(peak_bar * (1.0 - eff_trail), 2)
-                st = max(round(pos.stop, 2), cand_st) if cand_st < close * 0.998 else round(pos.stop, 2)
-            else:
+            if vn in TACTICAL_VARIANTS:
+                # Backtest V3/V5 trail: once +4% above entry, 6% off the peak, never
+                # below entry + 0.2% (a winner may not become a loser).
+                note = f"HOLD: {vn} swing, 6% trail after +4%"
                 st = round(pos.stop, 2)
+                if peak_bar > pos.entry * 1.04:
+                    cand_st = max(round(pos.entry * 1.002, 2), round(peak_bar * 0.94, 2))
+                    if cand_st > st and cand_st < close * 0.998:
+                        st = cand_st
+            else:
+                if rk <= 10_000:
+                    note = f"HOLD: {vn} rank #{rk} <= {w.hold_rank_buffer}, {dma_tag}"
+                else:
+                    note = f"HOLD: {vn} {pos.horizon} position {dma_tag}"
+                if peak_bar > pos.entry * (1.0 + w.trail_activate_gain_pct):
+                    cand_st = round(peak_bar * (1.0 - eff_trail), 2)
+                    st = max(round(pos.stop, 2), cand_st) if cand_st < close * 0.998 else round(pos.stop, 2)
+                else:
+                    st = round(pos.stop, 2)
 
         pos_h = pos.horizon if strict_prod and pos.horizon else Horizon.POSITIONAL.value
         e_lo = round(pos.entry * (1.0 - w.entry_band_pct), 2)
@@ -404,6 +709,8 @@ def screen_session_v2(
                     opened=pos.opened,
                     target=tgt,
                     horizon=pos.horizon,
+                    sleeve=pos.sleeve,
+                    variant=vn,
                 )
             )
             hold_meta[pos.symbol] = (close, tgt)
@@ -416,7 +723,7 @@ def screen_session_v2(
             "industry": pos.industry,
             "arm": Arm.DETERMINISTIC.value,
             "action": action,
-            "sleeve": Sleeve.MOMENTUM_BREAKOUT.value,
+            "sleeve": pos.sleeve or Sleeve.MOMENTUM_BREAKOUT.value,
             "horizon": pos.horizon if strict_prod and pos.horizon else Horizon.POSITIONAL.value,
             "entry_lo": e_lo,
             "entry_hi": e_hi,
@@ -502,13 +809,11 @@ def screen_session_v2(
     )
     slots_free = max(0, eff_max_pos - len(surviving_syms))
     cash_floor_frac = TIERED_DEFAULT.cash_floor_pct if strict_prod else 0.08
-    avail_cash = portfolio.cash + exiting_notional * 0.85 - portfolio.equity * cash_floor_frac
-    target_slot_notional = (
-        max(cfg.min_notional, (portfolio.equity * 0.93) / 9.0)
-        if strict_prod
-        else max(55_000.0, (portfolio.equity * 0.92) / eff_max_pos)
-    )
-    max_pair_corr = 0.65 if strict_prod else w.max_pair_corr
+    avail_cash = portfolio.cash + exiting_notional * EXITING_CASH_CREDIT - portfolio.equity * cash_floor_frac
+    # Legacy (non-strict, synthetic-test) sizing; strict_prod sizes per variant below.
+    legacy_slot_notional = max(55_000.0, (portfolio.equity * 0.92) / eff_max_pos)
+    max_pair_corr = MAX_PAIR_RESIDUAL_CORR if strict_prod else w.max_pair_corr
+    v3_week = cadence_week_index(d) % V3_CADENCE_WEEKS == 0
 
     corr_wset: set[date] | None = None
     if corr_index is not None:
@@ -569,35 +874,37 @@ def screen_session_v2(
                 cand_sleeve = Sleeve.MOMENTUM_BREAKOUT.value
                 cand_horizon = Horizon.POSITIONAL.value
                 cand_reasons = ["MV_ENSEMBLE", "V1_SORTINO_MOM", ReasonCode.MA_STACK_ALIGNED.value]
-                stop_pct = min(0.120, max(0.062, 2.8 * natr))
+                stop_pct = v1_stop_pct(natr)
                 target_mult = w.target_multiple
             elif close > sma200 and sma50 > sma200 and close > sma50 and sym_edge > 0.025 and up_dn_vol >= 1.15 and er63 >= 0.28 and cir >= 0.55:
                 variant_code = "V4"
                 cand_sleeve = Sleeve.SECTOR_ROTATION.value
                 cand_horizon = Horizon.POSITIONAL.value
                 cand_reasons = ["MV_ENSEMBLE", "V4_DIRICHLET_BARRIER", "V4_ACCUMULATION_THRUST"]
-                stop_pct = 0.075
+                stop_pct = tactical_stop_pct("V4")
                 target_mult = 2.2
             elif close > sma200 and td63 >= 1.5 and er63 >= 0.30 and res_mom > 0.25 and mom12 > w.min_mom_12_1:
                 variant_code = "V2"
                 cand_sleeve = Sleeve.MOMENTUM_BREAKOUT.value
                 cand_horizon = Horizon.POSITIONAL.value
                 cand_reasons = ["MV_ENSEMBLE", "V2_RESIDUAL_HAC", "V2_LOW_BETA_ALPHA"]
-                stop_pct = 0.075
+                stop_pct = tactical_stop_pct("V2")
                 target_mult = 2.2
-            elif close > sma200 and ret_z20 <= -1.15 and er63 >= 0.20 and cir >= 0.50 and ret1d > -0.04:
+            # V3 off its 3-week sub-cadence is not a V3 candidate at all (as in
+            # `_tactical_candidates`), so the name may still qualify as V5/V2 below.
+            elif v3_week and close > sma200 and ret_z20 <= -1.15 and er63 >= 0.20 and cir >= 0.50 and ret1d > -0.04:
                 variant_code = "V3"
                 cand_sleeve = Sleeve.MEAN_REVERSION.value
                 cand_horizon = Horizon.SWING.value
                 cand_reasons = ["MV_ENSEMBLE", "V3_OU_EQUILIBRIUM", "V3_BARRIER_FILTER"]
-                stop_pct = 0.060
+                stop_pct = tactical_stop_pct("V3")
                 target_mult = 1.35
             elif ov_spread > 0.0 and er63 >= 0.22 and ret_z20 <= -1.00 and cir >= 0.58 and ret1d > 0.0:
                 variant_code = "V5"
                 cand_sleeve = Sleeve.PULLBACK_IN_UPTREND.value
                 cand_horizon = Horizon.SWING.value
                 cand_reasons = ["MV_ENSEMBLE", "V5_CRISIS_SHIELD", "V5_OVERNIGHT_INFLECTION"]
-                stop_pct = 0.060
+                stop_pct = tactical_stop_pct("V5")
                 target_mult = 1.35
             elif close > sma200 and sma50 > sma200 and close > sma50 and mom12 > w.min_mom_12_1 and ret6m > w.min_ret_126d and er63 >= 0.22:
                 variant_code = "V2"
@@ -627,10 +934,16 @@ def screen_session_v2(
         ind_ok = (
             (ind_counts.get(ind, 0) < max_ind)
             and (ind_notional.get(ind, 0.0) / portfolio.equity < ind_cap_pct if portfolio.equity > 0 else True)
-            and (rem_sec_rs >= portfolio.equity * 0.003 if strict_prod else True)
+            and (rem_sec_rs >= portfolio.equity * MIN_INDUSTRY_RISK_HEADROOM_PCT if strict_prod else True)
         )
-        heat_ok = (rem_heat_rs >= portfolio.equity * 0.003) if strict_prod else True
-        rebal_ok = True if strict_prod else is_rebalance_day
+        heat_ok = (rem_heat_rs >= portfolio.equity * MIN_PORTFOLIO_HEAT_HEADROOM_PCT) if strict_prod else True
+        rebal_ok = (
+            variant_may_enter(variant_code, d, is_rebalance=is_rebalance_day, is_tactical=is_tactical_day)
+            if strict_prod
+            else is_rebalance_day
+        )
+        floor_rs = min_entry_notional(variant_code) if strict_prod else cfg.min_notional
+        slot_cap = max_slot_notional(variant_code, portfolio.equity) if strict_prod else legacy_slot_notional
 
         corr_ok = True
         if corr_index is not None and corr_wset is not None and surviving_syms:
@@ -639,7 +952,7 @@ def screen_session_v2(
                 for s_sym in surviving_syms
             )
 
-        would_alloc = min(target_slot_notional, adtv_20 * cfg.max_pct_of_adtv)
+        would_alloc = min(slot_cap, adtv_20 * cfg.max_pct_of_adtv)
         would_qty = int(would_alloc // close)
         would_notional = round(would_qty * close, 2)
         entry_lo = round(close * (1.0 - w.entry_band_pct), 2)
@@ -654,17 +967,19 @@ def screen_session_v2(
             and ind_ok
             and corr_ok
             and heat_ok
-            and avail_cash >= cfg.min_notional
+            and avail_cash >= floor_rs
         )
         qty = 0
         notional = 0.0
         if can_buy:
-            max_trade_risk_rs = (0.0098 if variant_code == "V1" else 0.0085) * portfolio.equity
-            risk_cap_alloc = min(max_trade_risk_rs, rem_heat_rs, rem_sec_rs) / stop_pct if strict_prod else target_slot_notional
-            alloc = min(target_slot_notional, risk_cap_alloc, avail_cash / 1.02, adtv_20 * cfg.max_pct_of_adtv)
+            # Risk-budgeted size, then a hard floor: a lot that cannot clear its
+            # variant floor is rejected (WATCH), never rounded up into it (I-11).
+            max_trade_risk_rs = max_trade_risk_rupees(variant_code, portfolio.equity)
+            risk_cap_alloc = min(max_trade_risk_rs, rem_heat_rs, rem_sec_rs) / stop_pct if strict_prod else slot_cap
+            alloc = min(slot_cap, risk_cap_alloc, avail_cash / ENTRY_CASH_BUFFER, adtv_20 * cfg.max_pct_of_adtv)
             cand_qty = int(alloc // close)
             cand_notional = round(cand_qty * close, 2)
-            if cand_notional >= cfg.min_notional:
+            if cand_notional >= floor_rs:
                 action = Action.BUY.value
                 qty = cand_qty
                 notional = cand_notional
@@ -675,7 +990,7 @@ def screen_session_v2(
                 ind_notional[ind] = ind_notional.get(ind, 0.0) + cand_notional
                 ind_risk_rs[ind] = ind_risk_rs.get(ind, 0.0) + trade_risk_rs
                 cur_open_risk_rs += trade_risk_rs
-                avail_cash -= cand_notional * 1.02
+                avail_cash -= cand_notional * ENTRY_CASH_BUFFER
                 afford_note = (
                     f"{variant_code} slot #{len(surviving_syms)} (rank #{row['rank']}, heat {cur_open_risk_rs / portfolio.equity * 100:.2f}%)"
                     if strict_prod and portfolio.equity > 0
@@ -684,29 +999,36 @@ def screen_session_v2(
             else:
                 action = Action.WATCH.value
                 rank_tag = f"(rank #{row['rank']}, {variant_code})"
-                if avail_cash / 1.02 < cfg.min_notional:
-                    afford_note = f"RISK-05c: cash headroom below Rs 50,000 floor {rank_tag}"
-                elif strict_prod and rem_heat_rs / stop_pct < cfg.min_notional:
-                    afford_note = f"TIER-04: portfolio heat headroom below Rs 50,000 floor {rank_tag}"
-                elif strict_prod and rem_sec_rs / stop_pct < cfg.min_notional:
-                    afford_note = f"TIER-03: {ind} risk headroom below Rs 50,000 floor {rank_tag}"
+                floor_tag = f"Rs {floor_rs:,.0f} {variant_code} floor"
+                if avail_cash / ENTRY_CASH_BUFFER < floor_rs:
+                    afford_note = f"RISK-05c: cash headroom below {floor_tag} {rank_tag}"
+                elif strict_prod and rem_heat_rs / stop_pct < floor_rs:
+                    afford_note = f"TIER-04: portfolio heat headroom below {floor_tag} {rank_tag}"
+                elif strict_prod and rem_sec_rs / stop_pct < floor_rs:
+                    afford_note = f"TIER-03: {ind} risk headroom below {floor_tag} {rank_tag}"
                 else:
-                    afford_note = f"RISK-01: below Rs 50,000 position floor {rank_tag}"
+                    afford_note = f"RISK-01: below {floor_tag} position floor {rank_tag}"
         else:
             action = Action.WATCH.value
             rank_tag = f"(rank #{row['rank']}, {variant_code})"
             if entries_blocked:
                 afford_note = f"ENTRY-BLOCK: {block_note or 'new entries blocked by regime'} {rank_tag}"
             elif not rebal_ok:
-                afford_note = f"WATCH: awaiting monthly rebalance {rank_tag}"
+                if not strict_prod or variant_code == "V1":
+                    afford_note = f"WATCH: awaiting monthly rebalance {rank_tag}"
+                else:
+                    afford_note = (
+                        f"WATCH: not an entry session -- tactical entries only on the first "
+                        f"session of a week or the monthly rebalance {rank_tag}"
+                    )
             elif not heat_ok:
                 afford_note = f"TIER-04: portfolio principal heat ceiling reached {rank_tag}"
             elif not ind_ok:
                 afford_note = f"TIER-03: industry cap reached for {ind} {rank_tag}"
             elif not corr_ok:
                 afford_note = f"TIER-04: pairwise residual correlation >= {max_pair_corr:.2f} {rank_tag}"
-            elif avail_cash < cfg.min_notional:
-                afford_note = f"RISK-05c: deployable cash below Rs 50,000 floor {rank_tag}"
+            elif avail_cash < floor_rs:
+                afford_note = f"RISK-05c: deployable cash below Rs {floor_rs:,.0f} {variant_code} floor {rank_tag}"
             else:
                 afford_note = f"TIER-02: portfolio slots full {rank_tag}"
 
@@ -953,6 +1275,7 @@ def _build_ensemble_store(
         return None
 
     dates = sorted(bars_eq["d"].unique().to_list())
+    tactical_dates = tactical_session_dates(dates)
     date_to_idx = {d: i for i, d in enumerate(dates)}
     symbols = elig_syms["symbol"].to_list()
     industries = [str(x or "Unclassified") for x in elig_syms["industry"].to_list()]
@@ -1172,7 +1495,7 @@ def _build_ensemble_store(
             np.add.at(sym_up_cnt, s_old[o_old == 1], -w_each)
             np.add.at(sym_dn_cnt, s_old[o_old == -1], -w_each)
             np.add.at(sym_tot_w, s_old, -w_each)
-        if exit_window and (d in rebal_dates or ti % 4 == 0):
+        if exit_window and (d in rebal_dates or d in tactical_dates):
             all_o = np.concatenate([x[1] for x in exit_window])
             all_ap = np.concatenate([x[2] for x in exit_window])
             all_va = np.concatenate([x[3] for x in exit_window])
@@ -1245,7 +1568,7 @@ def _tactical_candidates(ds: _EnsembleStore, d: date, variant: str, cfg: RiskCon
         return []
 
     if variant == "V3":
-        if reg != MacroRegime.SIDEWAYS_CHOP.value or b50 < 0.42 or (ti % 3 != 0):
+        if reg != MacroRegime.SIDEWAYS_CHOP.value or b50 < 0.42 or (cadence_week_index(d) % V3_CADENCE_WEEKS != 0):
             return []
         valid_am = elig & ~np.isnan(ds.amihud_21_m[ti])
         am_med = float(np.nanmedian(ds.amihud_21_m[ti, elig])) if np.any(valid_am) else 1e9
@@ -1331,15 +1654,14 @@ def _run_metavoter_4tier_backtest(
     max_per_ind = w.tiered_max_per_industry
     max_sec_risk_pct = TIERED_DEFAULT.max_industry_heat_pct
     max_port_heat_entry = w.tiered_max_portfolio_heat_pct
-    max_v1_risk_pct = 0.0098
-    max_tac_risk_pct = 0.0075
-    min_v1_notional = TIERED_DEFAULT.min_notional
-    min_tac_notional = 20_000.0
+    min_v1_notional = min_entry_notional("V1")
+    min_tac_notional = TACTICAL_MIN_NOTIONAL
     bear_tr = w.bear_shock_winner_trail_pct
 
     lot_var: dict[str, str] = {}
     session_regimes: dict[date, str] = {}
     monthly_rebal_set = monthly_rebalance_dates(ds.dates)
+    tactical_set = tactical_session_dates(ds.dates)
     first_day = True
     seq = 0
 
@@ -1372,7 +1694,7 @@ def _run_metavoter_4tier_backtest(
                     cs = max(round(lot.entry_price * 1.002, 2), round(lot.max_high_seen * 0.94, 2))
                     if cs > lot.stop and cs < lp * 0.998:
                         broker.trail_stop(oid, cs, run_id=run_id, ts=session_ts)
-                if vn == "V3" and si >= 0 and lot.sessions_held >= 4 and float(ds.ou_s_m[ti, si]) >= 0.45:
+                if vn == "V3" and si >= 0 and lot.sessions_held >= OU_EXIT_MIN_SESSIONS and float(ds.ou_s_m[ti, si]) >= OU_EXIT_S_SCORE:
                     if oid not in broker.pending_exits:
                         broker.schedule_exit(oid, reason="OU_EXIT")
             else:
@@ -1397,7 +1719,7 @@ def _run_metavoter_4tier_backtest(
                         broker.trail_stop(oid, ns, run_id=run_id, ts=session_ts)
 
         is_rebal = (d in monthly_rebal_set) or first_day
-        is_tactical = ti % 4 == 0
+        is_tactical = d in tactical_set
         if not (is_rebal or is_tactical):
             continue
         first_day = False
@@ -1449,7 +1771,7 @@ def _run_metavoter_4tier_backtest(
 
         if blocked or len(surviving_syms) >= max_slots:
             continue
-        avail_cash = broker.cash + exiting_notional * 0.85 - eq * TIERED_DEFAULT.cash_floor_pct
+        avail_cash = broker.cash + exiting_notional * EXITING_CASH_CREDIT - eq * TIERED_DEFAULT.cash_floor_pct
         if avail_cash < min_tac_notional:
             continue
 
@@ -1477,7 +1799,7 @@ def _run_metavoter_4tier_backtest(
                     scored_rows.append((base_c, r))
             scored_rows.sort(key=lambda x: -x[0])
 
-            target_slot_notional = max(35_000.0, (eq * 0.93) / 9.0)
+            target_slot_notional = max_slot_notional("V1", eq)
             for _sc, row in scored_rows:
                 if len(surviving_syms) >= max_slots or avail_cash < min_v1_notional:
                     break
@@ -1491,14 +1813,14 @@ def _run_metavoter_4tier_backtest(
                     continue
                 rem_sec = max_sec_risk_pct * eq - sec_risk.get(ind, 0.0)
                 rem_heat = max_port_heat_entry * eq - cur_open_risk_rs
-                if rem_sec < eq * 0.002 or rem_heat < eq * 0.003:
+                if rem_sec < eq * MIN_INDUSTRY_RISK_HEADROOM_PCT or rem_heat < eq * MIN_PORTFOLIO_HEAT_HEADROOM_PCT:
                     continue
-                if si >= 0 and any(_pit_pair_corr_60d(ds.res_ret_m, ti, si, osi, 60) >= 0.65 for osi in open_sis):
+                if si >= 0 and any(_pit_pair_corr_60d(ds.res_ret_m, ti, si, osi, 60) >= MAX_PAIR_RESIDUAL_CORR for osi in open_sis):
                     continue
                 price = float(row["close"])
                 natr = float(ds.natr14_m[ti, si]) if (si >= 0 and not math.isnan(ds.natr14_m[ti, si])) else 0.025
-                stp_i = min(0.120, max(0.062, 2.8 * natr))
-                alloc = min(target_slot_notional, min(max_v1_risk_pct * eq, rem_heat, rem_sec) / stp_i, avail_cash / 1.02, float(row["adtv_20"]) * cfg.max_pct_of_adtv)
+                stp_i = v1_stop_pct(natr)
+                alloc = min(target_slot_notional, min(max_trade_risk_rupees("V1", eq), rem_heat, rem_sec) / stp_i, avail_cash / ENTRY_CASH_BUFFER, float(row["adtv_20"]) * cfg.max_pct_of_adtv)
                 qty = int(alloc // price)
                 notional = qty * price
                 if notional < min_v1_notional:
@@ -1523,10 +1845,14 @@ def _run_metavoter_4tier_backtest(
                 sec_cap[ind] = sec_cap.get(ind, 0.0) + notional
                 cur_open_risk_rs += notional * stp_i
                 sec_risk[ind] = sec_risk.get(ind, 0.0) + notional * stp_i
-                avail_cash -= notional * 1.02
+                avail_cash -= notional * ENTRY_CASH_BUFFER
 
         if len(surviving_syms) < max_slots and avail_cash >= min_tac_notional:
             for vk in ("V3", "V5", "V4", "V2"):
+                # V1 never reaches here; the tactical gate re-checks V3's 3-week sub-cadence
+                # (also enforced inside _tactical_candidates) via the shared helper live uses.
+                if not variant_may_enter(vk, d, is_rebalance=is_rebal, is_tactical=is_tactical):
+                    continue
                 for cand in _tactical_candidates(ds, d, vk, cfg)[:4]:
                     if len(surviving_syms) >= max_slots or avail_cash < min_tac_notional:
                         break
@@ -1538,12 +1864,12 @@ def _run_metavoter_4tier_backtest(
                         continue
                     rem_sec = max_sec_risk_pct * eq - sec_risk.get(ind, 0.0)
                     rem_heat = max_port_heat_entry * eq - cur_open_risk_rs
-                    if rem_sec < eq * 0.002 or rem_heat < eq * 0.003:
+                    if rem_sec < eq * MIN_INDUSTRY_RISK_HEADROOM_PCT or rem_heat < eq * MIN_PORTFOLIO_HEAT_HEADROOM_PCT:
                         continue
-                    if any(_pit_pair_corr_60d(ds.res_ret_m, ti, cand.sym_idx, osi, 60) >= 0.65 for osi in open_sis):
+                    if any(_pit_pair_corr_60d(ds.res_ret_m, ti, cand.sym_idx, osi, 60) >= MAX_PAIR_RESIDUAL_CORR for osi in open_sis):
                         continue
-                    stop_p = 0.060 if vk in ("V3", "V5") else 0.075
-                    alloc = min(eq * 0.095, min(max_tac_risk_pct * eq, rem_heat, rem_sec) / stop_p, avail_cash / 1.02, cand.adtv20 * cfg.max_pct_of_adtv)
+                    stop_p = tactical_stop_pct(vk)
+                    alloc = min(max_slot_notional(vk, eq), min(max_trade_risk_rupees(vk, eq), rem_heat, rem_sec) / stop_p, avail_cash / ENTRY_CASH_BUFFER, cand.adtv20 * cfg.max_pct_of_adtv)
                     qty = int(alloc // cand.close)
                     notional = qty * cand.close
                     if notional < min_tac_notional:
@@ -1566,7 +1892,7 @@ def _run_metavoter_4tier_backtest(
                     sec_cap[ind] = sec_cap.get(ind, 0.0) + notional
                     cur_open_risk_rs += notional * stop_p
                     sec_risk[ind] = sec_risk.get(ind, 0.0) + notional * stop_p
-                    avail_cash -= notional * 1.02
+                    avail_cash -= notional * ENTRY_CASH_BUFFER
 
         if orders:
             broker.place_orders(orders, run_id=run_id, ts=session_ts)
