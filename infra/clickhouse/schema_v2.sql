@@ -320,3 +320,66 @@ CREATE TABLE IF NOT EXISTS ev.backtest_runs (
     curve_index_regime Array(LowCardinality(String))
 ) ENGINE = MergeTree
 ORDER BY (line, sessions, run_ts);
+
+-- --------------------------------------------------------- parallel strategy books
+CREATE TABLE IF NOT EXISTS ev.strategy_positions (
+    as_of       DateTime64(3, 'UTC'),
+    strategy_id LowCardinality(String),
+    arm         LowCardinality(String),
+    symbol      LowCardinality(String),
+    industry    LowCardinality(String),
+    qty         UInt32,
+    entry       Float64,
+    last        Float64,
+    stop        Float64,
+    target      Float64,
+    opened      Date,
+    horizon     LowCardinality(String),
+    sleeve      LowCardinality(String),
+    status      LowCardinality(String),
+    pnl         Float64
+) ENGINE = ReplacingMergeTree()
+ORDER BY (strategy_id, symbol, opened, as_of);
+
+CREATE TABLE IF NOT EXISTS ev.strategy_equity_daily (
+    d           Date,
+    strategy_id LowCardinality(String),
+    arm         LowCardinality(String),
+    is_champion UInt8,
+    equity      Float64,
+    cash        Float64,
+    deployed    Float64,
+    heat_pct    Float32,
+    drawdown    Float32,
+    watermark   Float64
+) ENGINE = ReplacingMergeTree()
+ORDER BY (strategy_id, d);
+
+-- --------------------------------------------------------- company intelligence (PIT)
+CREATE TABLE IF NOT EXISTS nx.company_profiles (
+    symbol           LowCardinality(String),
+    as_of_quarter    Date,
+    business_summary String,
+    catalysts        Array(String),
+    risks            Array(String),
+    source           LowCardinality(String),
+    filed_at         DateTime64(3, 'UTC'),
+    knowledge_time   DateTime64(3, 'UTC')
+) ENGINE = ReplacingMergeTree()
+ORDER BY (symbol, as_of_quarter);
+
+CREATE TABLE IF NOT EXISTS nx.management_risk (
+    symbol                  LowCardinality(String),
+    as_of_date              Date,
+    promoter_pledge_tier    LowCardinality(String),
+    auditor_flag            LowCardinality(String),
+    regulatory_flag         LowCardinality(String),
+    capital_allocation_flag LowCardinality(String),
+    guidance_track_record   LowCardinality(String),
+    mgmt_risk_score         Float32,
+    avoid_gate              UInt8,
+    evidence_excerpt        String,
+    degraded_mode           UInt8,
+    knowledge_time          DateTime64(3, 'UTC')
+) ENGINE = ReplacingMergeTree()
+ORDER BY (symbol, as_of_date);

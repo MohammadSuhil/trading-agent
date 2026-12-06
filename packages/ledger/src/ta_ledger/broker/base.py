@@ -148,6 +148,7 @@ class OpenLot:
     max_high_seen: float = 0.0
     missing_bars: int = 0
     max_sessions: int = 0
+    partial_exited: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         """Convert lot to a dictionary suitable for ledger serialization."""

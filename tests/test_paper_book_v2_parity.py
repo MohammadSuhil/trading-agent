@@ -137,13 +137,15 @@ def test_intraday_gap_through_stop_fills_at_open() -> None:
 
 
 def test_tactical_and_runner_trail_differently_on_the_same_path() -> None:
-    kw = {"entry": 100.0, "cur_stop": 94.0, "max_high": 107.0, "close": 106.0, "w": W}
+    kw = {"entry": 100.0, "cur_stop": 94.0, "max_high": 105.0, "close": 104.0, "w": W}
     # V3/V5: armed above +4%, 6% under the high, never below entry + 0.2%.
-    assert trail_stop_candidate(variant="V3", **kw) == 100.58
-    assert trail_stop_candidate(variant="V5", **kw) == 100.58
-    # Runners (V1/V2/V4) are not armed until +trail_activate_gain_pct (8%).
+    assert trail_stop_candidate(variant="V3", **kw) == 100.2
+    assert trail_stop_candidate(variant="V5", **kw) == 100.2
+    # Runners (V1/V2/V4) are not armed below +1R (+6% here) and +trail_activate_gain_pct (8%).
     for v in ("V1", "V2", "V4"):
         assert trail_stop_candidate(variant=v, **kw) is None
+    # Once a runner reaches +1R (106+), breakeven lock arms at entry * 1.002.
+    assert trail_stop_candidate(variant="V1", entry=100.0, cur_stop=94.0, max_high=107.0, close=106.0, w=W) == 100.2
 
 
 def test_trail_never_lowers_and_never_sits_at_the_close() -> None:
@@ -230,7 +232,8 @@ def test_bear_shock_needs_both_the_regime_and_weak_breadth() -> None:
 
 def test_bear_shock_tightens_runners_only() -> None:
     kw = {"entry": 100.0, "cur_stop": 90.0, "max_high": 120.0, "close": 118.0, "w": W}
-    assert trail_stop_candidate(variant="V1", **kw) == round(120.0 * (1 - W.trail_drawdown_pct), 2)
+    # Calm runner at +2R locks at least breakeven (100.2) rather than 99.6 below entry.
+    assert trail_stop_candidate(variant="V1", **kw) == 100.2
     assert trail_stop_candidate(variant="V1", bear_shock=True, **kw) == round(120.0 * (1 - W.bear_shock_winner_trail_pct), 2)
     assert trail_stop_candidate(variant="V3", bear_shock=True, **kw) == trail_stop_candidate(variant="V3", **kw)
 
@@ -243,7 +246,7 @@ def test_eod_book_applies_bear_tightening_from_the_live_macro_state(monkeypatch:
     monkeypatch.setattr(nightly, "live_macro_state", lambda *_a, **_k: ("BEAR_HIGH_VOL_SHOCK", 0.30))
     shock = _FakeCH(_pos(sleeve="MOMENTUM_BREAKOUT", stop=90.0, horizon="POSITIONAL"))
     step_paper_book(shock, _res(d1), bars, auto_buy=False)
-    assert calm.ledger("STOP_TRAILED")[0]["new_stop"] == 99.6
+    assert calm.ledger("STOP_TRAILED")[0]["new_stop"] == 100.2
     assert shock.ledger("STOP_TRAILED")[0]["new_stop"] == 109.2
 
 

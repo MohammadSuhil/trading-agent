@@ -138,6 +138,14 @@ class ChallengerWeights:
     profit_lock_gain_pct: float = 0.27
     profit_lock_trail_pct: float = 0.12
     climax_gain_pct: float = 0.60
+    breakeven_lock_r: float = 1.0
+    trail_atr_mult: float = 2.5
+    profit_lock_atr_mult: float = 2.0
+    weekly_rank_exit_buffer: int = 50
+    mom_fade_min_r: float = 2.0
+    partial_exit_r: float = 2.0
+    partial_exit_frac: float = 0.5
+    target_atr_cap_mult: float = 4.0
 
 
 def load_challenger_weights(
@@ -183,5 +191,13 @@ def load_challenger_weights(
         profit_lock_gain_pct=float(data.get("profit_lock_gain_pct", 0.27)),
         profit_lock_trail_pct=float(data.get("profit_lock_trail_pct", 0.12)),
         climax_gain_pct=float(data.get("climax_gain_pct", 0.60)),
+        breakeven_lock_r=float(data.get("breakeven_lock_r", 1.0)),
+        trail_atr_mult=float(data.get("trail_atr_mult", 2.5)),
+        profit_lock_atr_mult=float(data.get("profit_lock_atr_mult", 2.0)),
+        weekly_rank_exit_buffer=int(data.get("weekly_rank_exit_buffer", 50)),
+        mom_fade_min_r=float(data.get("mom_fade_min_r", 2.0)),
+        partial_exit_r=float(data.get("partial_exit_r", 2.0)),
+        partial_exit_frac=float(data.get("partial_exit_frac", 0.5)),
+        target_atr_cap_mult=float(data.get("target_atr_cap_mult", 4.0)),
     )
 

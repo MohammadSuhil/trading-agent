@@ -564,20 +564,55 @@ def portfolio() -> dict:
         except Exception:  # noqa: BLE001
             equity_curve = []
 
-        # ADR-0005 benchmark over the live book's own dates. md.benchmark_1d
-        # was never populated, so this chart never had a benchmark line.
+        # ADR-0005 benchmark over the live book's own dates: read md.benchmark_1d first,
+        # falling back to md.index_1d if benchmark_1d has not yet synced.
         benchmark_curve = []
         if equity_curve:
             try:
                 lo, hi = equity_curve[0]["d"], equity_curve[-1]["d"]
-                benchmark_curve = _rows(ch.query_pit(
-                    "md.index_1d", a, columns="d, index_name AS index_id, close, knowledge_time",
-                    where=f"index_name = 'Nifty 500' AND d >= '{lo}' AND d <= '{hi}'", order_by="d ASC",
-                ).sort("knowledge_time").unique(subset=["d"], keep="last").sort("d").drop("knowledge_time"))
-                for r in benchmark_curve:
-                    r["series_kind"], r["tri_source"] = "PRICE", "PUBLISHED_PRICE"
+                bm_df = ch.query_pit(
+                    "md.benchmark_1d", a,
+                    columns="d, index_id, series_kind, close, tri_source, knowledge_time",
+                    where=f"index_id = 'NIFTY500' AND d >= '{lo}' AND d <= '{hi}'",
+                    order_by="d ASC",
+                )
+                if not bm_df.is_empty():
+                    benchmark_curve = _rows(
+                        bm_df.sort("knowledge_time").unique(subset=["d"], keep="last").sort("d").drop("knowledge_time")
+                    )
+                else:
+                    benchmark_curve = _rows(ch.query_pit(
+                        "md.index_1d", a, columns="d, index_name AS index_id, close, knowledge_time",
+                        where=f"index_name = 'Nifty 500' AND d >= '{lo}' AND d <= '{hi}'", order_by="d ASC",
+                    ).sort("knowledge_time").unique(subset=["d"], keep="last").sort("d").drop("knowledge_time"))
+                    for r in benchmark_curve:
+                        r["series_kind"], r["tri_source"] = "PRICE", "PUBLISHED_PRICE"
             except Exception:  # noqa: BLE001
                 benchmark_curve = []
+
+        benchmark_return_pct: float | None = None
+        excess_return_pct: float | None = None
+        if len(equity_curve) >= 2 and len(benchmark_curve) >= 2:
+            eq0 = float(equity_curve[0]["equity"])
+            eq1 = float(equity_curve[-1]["equity"])
+            bm0 = float(benchmark_curve[0]["close"])
+            bm1 = float(benchmark_curve[-1]["close"])
+            if eq0 > 0 and bm0 > 0:
+                port_ret = (eq1 / eq0) - 1.0
+                bm_ret = (bm1 / bm0) - 1.0
+                benchmark_return_pct = round(bm_ret, 6)
+                excess_return_pct = round(port_ret - bm_ret, 6)
+
+        from ta_quant.learning import summarize_independent_outcomes
+        try:
+            det_out = ch.query_pit(
+                "ev.outcomes", a,
+                columns="symbol, entry_date, exit_date, r_multiple, uniqueness_w",
+                where="arm = 'DETERMINISTIC'",
+            )
+            independent_outcomes = summarize_independent_outcomes(det_out)
+        except Exception:  # noqa: BLE001
+            independent_outcomes = {"n_raw": 0, "n_eff": 0.0, "win_rate": None, "mean_r": None}
 
         try:
             import json
@@ -658,6 +693,9 @@ def portfolio() -> dict:
             "trades": trades,
             "equity_curve": equity_curve,
             "benchmark_curve": benchmark_curve,
+            "benchmark_return_pct": benchmark_return_pct,
+            "excess_return_pct": excess_return_pct,
+            "independent_outcomes": independent_outcomes,
         }
 
 
@@ -1397,6 +1435,35 @@ def simulation(sessions: int | None = None) -> dict:
                  f"realised daily returns (FROZEN_CONTROL rules). Interval is the 5th-95th percentile of "
                  f"one-year return; {r['sim_p_loss']:.0%} of paths lose money. It assumes the future "
                  f"resembles that history -- it is not a forecast."),
+    }
+
+
+@app.get("/api/strategies")
+def strategies() -> dict:
+    """Registered Champion + parallel Research shadow strategies and promotion verdicts."""
+    from ta_quant.strategies import evaluate_promotion_gates, load_strategy_registry
+
+    specs = load_strategy_registry()
+    with _ch() as ch:
+        a = _now()
+        try:
+            gates = evaluate_promotion_gates(ch, a)
+        except Exception:  # noqa: BLE001
+            gates = []
+    gate_by_id = {g["strategy_id"]: g for g in gates}
+    return {
+        "strategies": [
+            {
+                "strategy_id": s.strategy_id,
+                "role": s.role,
+                "arm": s.arm.value,
+                "risk_mode": s.risk_mode,
+                "enabled": s.enabled,
+                "description": s.description,
+                "promotion": gate_by_id.get(s.strategy_id),
+            }
+            for s in specs
+        ],
     }
 
 
