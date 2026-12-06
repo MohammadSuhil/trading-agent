@@ -1,0 +1,32 @@
+{
+    "files.watcherExclude": {
+        "**/.git/objects/**": true,
+        "**/.venv/**": true,
+        "**/node_modules/**": true,
+        "**/__pycache__/**": true,
+        "**/.pytest_cache/**": true,
+        "**/.ruff_cache/**": true,
+        "**/data/raw/**": true,
+        "**/data/clickhouse/**": true,
+        "**/data/mongo/**": true,
+        "**/data/logs/**": true,
+        "**/legacy/**": true
+    },
+    "search.exclude": {
+        "**/.venv": true,
+        "**/node_modules": true,
+        "**/__pycache__": true,
+        "**/.pytest_cache": true,
+        "**/.ruff_cache": true,
+        "**/data": true,
+        "**/legacy": true
+    },
+    "python.analysis.exclude": [
+        "**/.venv/**",
+        "**/node_modules/**",
+        "**/__pycache__/**",
+        "**/data/**",
+        "**/legacy/**"
+    ],
+    "python.analysis.diagnosticMode": "openFilesOnly"
+}

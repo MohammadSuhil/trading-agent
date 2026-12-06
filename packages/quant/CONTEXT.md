@@ -32,6 +32,21 @@ dates instead (survivorship — see M3 known traps).
 so tonight's cards are honestly "no demonstrated edge". `infer_regime` is a
 four-threshold stand-in for the M10 HMM.
 
+**Paper book exits (`nightly.step_paper_book` & `intraday.step_intraday_book`):**
+`barrier_hit=UP` only when the bar's high touched the stored execution target (filled at target).
+A SELL card closed at the close is `SIGNAL_SELL`/`ROTATE`/`VERTICAL`, never UP — the SWING
+profit-take is `PROFIT_TAKE`, not `TARGET_REACHED` (ledger events ≤ seq 8 from 2026-11-17 still
+carry the old UP label). `screen_session_v2` tests the stop on the bar **low**, matching the book.
+Cards and `/api/portfolio` display realistic structural milestone targets & R:R via
+`realistic_display_target` (~2R SWING, ~3R POSITIONAL), while POSITIONAL rows in `ev.positions`
+keep the `entry × target_multiple` (5.0x) runner ceiling and use `runner_stage_rules` for
+progressive profit protection: **17% trail + 200-DMA** early in the trade, tightening to
+**12% trail + 50-DMA** once price reaches the first structural target (`+27%` / ~3R,
+`profit_lock_gain_pct`) and **12% trail + 20-DMA** on climax extension (`+60%`, `climax_gain_pct`)
+across 15m intraday candles, EOD screens, and historical backtests. The EOD paper book
+iterates chronologically over all bars `opened < d <= res.d` and `execute_nightly` backfills
+any missed sessions in `pending_sessions`.
+
 **Tests:** `tests/test_market_regime.py`, `tests/test_action_semantics.py`. **No
 golden vectors for factors or trend yet** — the biggest hole in the suite (M2).
 

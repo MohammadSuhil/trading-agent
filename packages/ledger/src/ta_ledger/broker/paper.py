@@ -46,6 +46,29 @@ def apply_costs(
     return compute_costs(buy_turnover, sell_turnover, product, cfg=cfg)
 
 
+def stop_exit_price(stop: float, bar_open: float) -> tuple[float, bool]:
+    """Price a stop-out on a bar that touched `stop`: `(fill_price, gapped)`.
+
+    A resting stop is a trigger, not a guarantee. When the bar *opens* at or below the
+    stop (overnight gap, or a 15-minute candle that opens through it after a halt) the
+    first tradable price is the open, so filling at the stop would book a loss that
+    could never have been realised and make every gap-prone name look safer than it
+    is. This is the same rule `simulate_fill` applies to an `OpenLot` (`GAP_STOP`);
+    the nightly paper book and the intraday monitor call this so all three price a
+    gap identically.
+
+    >>> stop_exit_price(100.0, 104.0)
+    (100.0, False)
+    >>> stop_exit_price(100.0, 92.5)
+    (92.5, True)
+    >>> stop_exit_price(100.0, 100.0)
+    (100.0, True)
+    """
+    if bar_open <= stop:
+        return float(bar_open), True
+    return float(stop), False
+
+
 def simulate_fill(
     item: Order | OpenLot,
     bar: BarData,
