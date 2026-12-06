@@ -242,6 +242,7 @@ class PaperBroker:
         self.open_lots: dict[str, OpenLot] = {}
         self.pending_orders: dict[str, Order] = {}
         self.pending_exits: dict[str, str] = {}
+        self.pending_partial_exits: dict[str, tuple[float, str]] = {}
         self.events: list[LedgerEvent] = []
         self.equity_curve: list[dict[str, Any]] = []
         self.outcomes: list[dict[str, Any]] = []
@@ -331,6 +332,19 @@ class PaperBroker:
         """Schedule an exit for an open position."""
         if order_id in self.open_lots:
             self.pending_exits[order_id] = reason
+
+    def schedule_partial_exit(
+        self, order_id: str, *, frac: float = 0.5, reason: str = "PARTIAL_PROFIT_2R"
+    ) -> None:
+        """Schedule a partial exit (e.g. 50% at +2R) for the next session's open.
+
+        No-op if the lot has already taken a partial exit or has qty < 2.
+        """
+        lot = self.open_lots.get(order_id)
+        if lot is None or lot.partial_exited or lot.qty < 2:
+            return
+        if order_id not in self.pending_exits:
+            self.pending_partial_exits[order_id] = (max(0.1, min(0.9, float(frac))), reason)
 
     def step_session(
         self,
@@ -497,6 +511,7 @@ class PaperBroker:
 
             # Bar IS present: check for pending exits first
             if order_id in self.pending_exits:
+                self.pending_partial_exits.pop(order_id, None)
                 sched_reason = self.pending_exits.pop(order_id)
                 fill_price = bar.open
                 gross = lot.qty * fill_price
@@ -548,6 +563,65 @@ class PaperBroker:
                 )
                 emitted.append(ev)
             else:
+                # Pending partial exit (e.g. 50% at +2R) fills at today's open before
+                # evaluating stops/targets on the remaining shares.
+                if order_id in self.pending_partial_exits and not lot.partial_exited and lot.qty >= 2:
+                    p_frac, p_reason = self.pending_partial_exits.pop(order_id)
+                    sell_qty = max(1, min(lot.qty - 1, int(lot.qty * p_frac)))
+                    rem_qty = lot.qty - sell_qty
+                    fill_price = bar.open
+                    gross = sell_qty * fill_price
+                    exit_cost = compute_costs(0.0, gross, self.product, cfg=self.cost_cfg).total
+                    net = gross - exit_cost
+                    self.cash += net
+
+                    alloc_entry_cost = lot.entry_cost * (sell_qty / lot.qty)
+                    rem_entry_cost = lot.entry_cost - alloc_entry_cost
+                    pnl_rupees = round(net - (sell_qty * lot.entry_price + alloc_entry_cost), 2)
+                    risk_unit = lot.entry_price - lot.initial_stop
+                    r_multiple = (
+                        round((fill_price - lot.entry_price) / risk_unit, 4)
+                        if risk_unit > 0
+                        else 0.0
+                    )
+                    holding_days = (d - lot.entry_date).days
+                    partial_outcome = {
+                        "rec_id": f"{lot.order_id}-P1",
+                        "symbol": lot.symbol,
+                        "arm": lot.arm.value,
+                        "horizon": lot.horizon.value,
+                        "entry_date": lot.entry_date.isoformat(),
+                        "entry_price": lot.entry_price,
+                        "exit_date": d.isoformat(),
+                        "exit_price": fill_price,
+                        "barrier_hit": BarrierHit.UP.value,
+                        "r_multiple": r_multiple,
+                        "pnl_rupees": pnl_rupees,
+                        "mae_r": 0.0,
+                        "mfe_r": r_multiple,
+                        "holding_days": holding_days,
+                    }
+                    self.outcomes.append(partial_outcome)
+                    ev_p = self._append_event(
+                        ts=ts,
+                        run_id=run_id,
+                        kind=EventKind.POSITION_CLOSED,
+                        payload={
+                            **partial_outcome,
+                            "qty": sell_qty,
+                            "remaining_qty": rem_qty,
+                            "partial": True,
+                            "gross_notional": gross,
+                            "cost_rupees": exit_cost,
+                            "net_notional": net,
+                            "stop_slippage_bps": 0.0,
+                            "reason": p_reason,
+                        },
+                    )
+                    emitted.append(ev_p)
+                    lot = replace(lot, qty=rem_qty, entry_cost=rem_entry_cost, partial_exited=True)
+                    self.open_lots[order_id] = lot
+
                 # Normal exit evaluation
                 exit_fill = simulate_fill(lot, bar, product=self.product, cfg=self.cost_cfg)
                 if exit_fill.filled:

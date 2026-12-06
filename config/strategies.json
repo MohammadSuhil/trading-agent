@@ -1,0 +1,54 @@
+{
+  "version": 1,
+  "strategies": [
+    {
+      "strategy_id": "V2_CHAMPION",
+      "role": "CHAMPION",
+      "arm": "DETERMINISTIC",
+      "risk_mode": "TIERED_DEFAULT",
+      "enabled": true,
+      "description": "Live v2 Sortino-Momentum rank-buffer champion writing the live paper book."
+    },
+    {
+      "strategy_id": "V1_FROZEN_CONTROL",
+      "role": "RESEARCH",
+      "arm": "FROZEN_CONTROL",
+      "risk_mode": "RISK_DEFAULT",
+      "weights_path": "config/weights.v1.json",
+      "enabled": true,
+      "description": "Immutable day-1 v1 scoring control arm (Invariant P-04)."
+    },
+    {
+      "strategy_id": "V2_ADAPTIVE_RISK",
+      "role": "RESEARCH",
+      "arm": "DETERMINISTIC",
+      "risk_mode": "ADAPTIVE",
+      "enabled": true,
+      "description": "v2 Sortino-Momentum challenger using adaptive risk sizing in shadow."
+    },
+    {
+      "strategy_id": "GBDT_META_V1",
+      "role": "RESEARCH",
+      "arm": "GBDT_META",
+      "risk_mode": "ADAPTIVE",
+      "enabled": true,
+      "description": "Walk-forward PIT GBDT meta-model challenger in shadow."
+    },
+    {
+      "strategy_id": "COMMITTEE_VETO_V1",
+      "role": "RESEARCH",
+      "arm": "COMMITTEE",
+      "risk_mode": "ADAPTIVE",
+      "enabled": true,
+      "description": "Lean LLM committee veto and conviction challenger in shadow."
+    },
+    {
+      "strategy_id": "RANDOM_BASELINE",
+      "role": "RESEARCH",
+      "arm": "RANDOM",
+      "risk_mode": "TIERED_DEFAULT",
+      "enabled": true,
+      "description": "Seeded liquidity-gated random selection baseline."
+    }
+  ]
+}

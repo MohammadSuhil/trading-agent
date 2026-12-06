@@ -50,6 +50,7 @@ was never stored.
 3. **Raw bytes are immutable.** `data/raw/YYYY/MM/DD/` is written *before* anything parses.
 4. **One model resident at a time**, enforced at three levels that fail differently.
 5. **The evaluation harness exists before the strategy; the strategy before the model.**
+6. **1 Live Champion + N Research Challengers.** Only the single promoted Champion writes live `ev.positions` / `ev.equity_daily`; parallel research strategies execute identically on shared PIT inputs and fill/cost code in isolated shadow books.
 
 ## User's decisions (do not re-litigate)
 
