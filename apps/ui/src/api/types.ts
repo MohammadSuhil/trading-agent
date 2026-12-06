@@ -225,11 +225,35 @@ export type PositionRow = {
   last?: N;
   stop?: N;
   target?: N;
+  exec_target?: N;
+  rr?: N;
+  trailing_runner?: boolean | null;
+  trail_pct?: N;
+  dma_floor?: N;
   pnl?: N;
   pnl_pct?: N;
   risk_rupees?: N;
   opened?: S;
   horizon?: S;
+};
+
+export type IntradaySyncResult = {
+  ok?: boolean;
+  skipped?: boolean;
+  reason?: S;
+  synced_at?: S;
+  quotes_fetched?: N;
+  updated?: string[];
+  trailed?: string[];
+  closed?: string[];
+  quotes?: Record<string, {
+    last?: N;
+    day_high?: N;
+    day_low?: N;
+    bars?: N;
+    source?: S;
+    session_date?: S;
+  }>;
 };
 
 export type EquityPoint = {
@@ -368,7 +392,13 @@ export type IndustryRow = {
   notional?: N;
   pct_equity?: N;
   n_names?: N;
+  max_names?: N;
   cap_pct?: N;
+  heat_rupees?: N;
+  heat_pct?: N;
+  heat_cap_pct?: N;
+  headroom_rupees?: N;
+  headroom_frac?: N;
   headroom?: N;
 };
 

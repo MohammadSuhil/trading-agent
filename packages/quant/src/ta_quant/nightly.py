@@ -6,23 +6,40 @@ guard with an explicit as-of rather than `now()`.
 """
 from __future__ import annotations
 
+import json
 import logging
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import replace
-from datetime import UTC, date, datetime, time
+from datetime import UTC, date, datetime, time, timedelta
 from typing import Any
 
 import polars as pl
-from ta_core.asof import AsOf
+from ta_core.asof import AsOf, build_pit_query
 from ta_core.costs import compute_costs
 from ta_core.enums import Arm, ProductType
 from ta_core.timefmt import IST
 from ta_datafeed.adjust import apply_adjustments, infer_corporate_actions
 from ta_datafeed.sources.surveillance import load_surveillance_symbols
 from ta_datafeed.store import GuardedClient
+from ta_ledger.broker.paper import stop_exit_price
 from ta_ledger.events import GENESIS_HASH, EventKind, LedgerEvent, events_to_df
-from ta_ledger.risk import DEFAULT, Portfolio, Position
+from ta_ledger.risk import (
+    DEFAULT,
+    TIERED_DEFAULT,
+    Portfolio,
+    Position,
+)
 
+from .challenger import (
+    ENTRY_CASH_BUFFER,
+    TACTICAL_VARIANTS,
+    min_entry_notional,
+    runner_stage_rules,
+    variant_of,
+)
 from .pipeline import RunResult, run_nightly
+from .regime import MacroRegime, classify_macro_regime_panel
+from .weights import ChallengerWeights, load_challenger_weights
 
 log = logging.getLogger(__name__)
 
@@ -71,6 +88,25 @@ def latest_session(ch: GuardedClient) -> date:
     return df["d"][0]
 
 
+def anchor_load_start(start: date) -> date:
+    """Floor the first loaded bar to the first day of its calendar quarter.
+
+    A "last N sessions" load slides its first bar forward one session per day. Some
+    state is seeded from that first bar -- Wilder ATR, 200/252-row rolling windows of
+    thinly traded names, the barrier path library, breadth -- and the portfolio
+    path amplifies those tiny seed differences: on 2026-11-17 data, lookback 1569 vs
+    1570 (same backtest window) returned +188.7% vs +215.8%. Anchoring the seed to
+    the quarter makes every run within a quarter share it bit-for-bit, so results
+    move only when the backtest window itself moves. It only ever loads *more*
+    history, never less.
+
+    >>> from datetime import date
+    >>> anchor_load_start(date(2020, 7, 24)), anchor_load_start(date(2020, 9, 30))
+    (datetime.date(2020, 7, 1), datetime.date(2020, 7, 1))
+    """
+    return date(start.year, 3 * ((start.month - 1) // 3) + 1, 1)
+
+
 def load_panel_inputs(
     ch: GuardedClient, d: date, *, a: AsOf, lookback: int = LOOKBACK_SESSIONS
 ) -> tuple[pl.DataFrame, pl.DataFrame]:
@@ -84,6 +120,7 @@ def load_panel_inputs(
         f"WHERE knowledge_time <= {a.sql()} ORDER BY d DESC LIMIT {lookback})",
         a,
     )["d"][0]
+    start = anchor_load_start(start)
 
     bars = ch.query_pit(
         "md.bars_1d", a,
@@ -109,7 +146,8 @@ def load_panel_inputs(
     try:
         stored_actions = ch.query_pit(
             "md.corporate_actions", a,
-            columns="symbol, ex_date, action_type, ratio_from, ratio_to, adj_factor, dividend, knowledge_time",
+            columns=("symbol, ex_date, action_type, ratio_from, ratio_to, dividend, "
+                     "adj_factor, announce_date, knowledge_time"),
         )
     except Exception as e:  # noqa: BLE001
         log.warning("md.corporate_actions read failed (%s); using inferred only", e)
@@ -117,7 +155,12 @@ def load_panel_inputs(
 
     if not stored_actions.is_empty():
         if not inferred_actions.is_empty():
-            actions = pl.concat([inferred_actions, stored_actions]).unique(
+            # Align by name, not position: the inferred frame and the stored
+            # read only matched while md.corporate_actions was empty; a
+            # positional concat raised ShapeError the first time it was not.
+            actions = pl.concat(
+                [inferred_actions, stored_actions], how="diagonal_relaxed"
+            ).unique(
                 subset=["symbol", "ex_date"], keep="last"
             )
         else:
@@ -143,9 +186,74 @@ def load_panel_inputs(
     return bars, members
 
 
-def current_portfolio(ch: GuardedClient, *, equity: float = 500_000.0) -> Portfolio:
+def _as_date(v: Any) -> date:
+    if isinstance(v, datetime):
+        return v.date()
+    if isinstance(v, date):
+        return v
+    return datetime.strptime(str(v)[:10], "%Y-%m-%d").date()
+
+
+def load_entry_reasons(
+    ch: GuardedClient, a: AsOf, keys: Iterable[tuple[str, date]]
+) -> dict[tuple[str, date], list[str]]:
+    """Reason codes of the BUY card that opened each `(symbol, opened)` lot.
+
+    `ev.positions` persists the sleeve but not the MetaVoter variant, and V1/V2 share
+    MOMENTUM_BREAKOUT -- yet they have different holding limits (252 vs 42 sessions)
+    and exit targets. The card that bought the lot carries `V2_*` codes, so it is the
+    only record that can tell them apart. Read through the PIT guard bounded at the
+    run's own as-of (I-01/I-02) and filtered to the held symbols and their open dates,
+    so it is a few rows, never a history scan. Any failure degrades to `{}` and the
+    caller falls back to the sleeve-only mapping (V1 for MOMENTUM_BREAKOUT -- the
+    strictest exit set, so an unknown lot is never held under looser rules).
+    """
+    keys = {(str(s), _as_date(d)) for s, d in keys}
+    if not keys:
+        return {}
+    syms = sorted({s for s, _ in keys})
+    days = sorted({d for _, d in keys})
+    sym_sql = ", ".join("'" + s.replace("'", "''") + "'" for s in syms)
+    day_sql = ", ".join(f"'{d.isoformat()}'" for d in days)
+    try:
+        df = ch.query_df(
+            build_pit_query(
+                "ev.recommendations", a, columns="d, symbol, reasons",
+                where=f"action = 'BUY' AND symbol IN ({sym_sql}) AND d IN ({day_sql})",
+            ),
+            a,
+        )
+    except Exception as e:  # noqa: BLE001 - variant falls back to sleeve-only
+        log.debug("entry reasons unavailable (%s); sleeve-only variants", e)
+        return {}
+    out: dict[tuple[str, date], list[str]] = {}
+    if df is None or df.is_empty() or not {"d", "symbol", "reasons"} <= set(df.columns):
+        return out
+    for r in df.iter_rows(named=True):
+        k = (str(r["symbol"]), _as_date(r["d"]))
+        if k not in keys:
+            continue
+        reasons = [str(x) for x in (r["reasons"] or [])]
+        # A re-run can leave several BUY cards for the same (symbol, d); prefer the
+        # one that names its variant over a legacy card that does not.
+        if k not in out or (variant_of("", reasons) != "V1" and variant_of("", out[k]) == "V1"):
+            out[k] = reasons
+    return out
+
+
+def current_portfolio(
+    ch: GuardedClient, *, equity: float = 500_000.0, as_of: AsOf | None = None
+) -> Portfolio:
     """Rebuild the open book. Empty on a fresh install, which is the honest
-    starting state -- not a simulated history."""
+    starting state -- not a simulated history.
+
+    Each `Position` carries its `sleeve` (from `ev.positions`) and its MetaVoter
+    `variant`, because exits, trailing and holding limits are variant-specific and a
+    book that cannot say which rules a lot was bought under will manage it with the
+    wrong ones. The variant needs the entry card's reason codes; those are read only
+    when the caller supplies the run's `as_of` (the PIT bound). Without one the
+    variant is sleeve-only -- never an unbounded read to fill the gap.
+    """
     try:
         pos_df = ch.query_df(
             "SELECT as_of, symbol, industry, qty, entry, last, stop, target, opened, horizon, sleeve, status, pnl "
@@ -172,6 +280,12 @@ def current_portfolio(ch: GuardedClient, *, equity: float = 500_000.0) -> Portfo
     except Exception as e:  # noqa: BLE001
         log.debug("outcomes query unavailable: %s", e)
 
+    rows = list(pos_df.iter_rows(named=True)) if not pos_df.is_empty() else []
+    reasons_by_lot = (
+        load_entry_reasons(ch, as_of, ((r["symbol"], r["opened"]) for r in rows))
+        if as_of is not None and rows
+        else {}
+    )
     items = tuple(
         Position(
             symbol=str(r["symbol"]),
@@ -183,9 +297,14 @@ def current_portfolio(ch: GuardedClient, *, equity: float = 500_000.0) -> Portfo
             opened=r["opened"],
             target=float(r.get("target") or 0.0),
             horizon=str(r.get("horizon") or "SWING"),
+            sleeve=str(r.get("sleeve") or ""),
+            variant=variant_of(
+                str(r.get("sleeve") or ""),
+                reasons_by_lot.get((str(r["symbol"]), _as_date(r["opened"]))),
+            ),
         )
-        for r in pos_df.iter_rows(named=True)
-    ) if not pos_df.is_empty() else ()
+        for r in rows
+    )
 
     cost_basis = sum(p.entry * p.qty for p in items)
     deployed = sum(p.last * p.qty for p in items)
@@ -197,6 +316,340 @@ def current_portfolio(ch: GuardedClient, *, equity: float = 500_000.0) -> Portfo
         positions=items,
         watermark=max(equity, total_equity),
     )
+
+
+# ---------------------------------------------------------------------------
+# Open-position management rules shared by the EOD paper book (`step_paper_book`)
+# and the 15-minute monitor (`intraday.step_intraday_book`).
+#
+# Source of truth: `challenger._run_metavoter_4tier_backtest` and the PaperBroker it
+# drives. Every literal below is a copy of a literal there, named so a reviewer can
+# diff the two. The point of extracting them into pure functions is that EOD and
+# intraday call the SAME code: two hand-copied trailing rules drift (the intraday
+# monitor used to trail V3/V5 swing lots with the 17% runner trail), and a book
+# managed differently from the backtest that justified it is evaluating a strategy
+# nobody tested.
+# ---------------------------------------------------------------------------
+
+TACTICAL_TRAIL_ACTIVATE_GAIN = 0.04
+"""V3/V5 trail arms once the lot's max high exceeds entry by 4%."""
+TACTICAL_TRAIL_PCT = 0.06
+"""V3/V5 trail sits 6% under the max high ..."""
+TACTICAL_BREAKEVEN_MULT = 1.002
+"""... but never below entry + 0.2% (costs) once armed: a 4% winner never becomes a loser."""
+TRAIL_CLOSE_GUARD = 0.998
+"""A trailed stop must sit >= 0.2% under the close it was computed on, else it would
+trigger on the next tick and turn a trail into a market sell at the close."""
+BEAR_SHOCK_MAX_BREADTH = 0.35
+"""Bear-shock tightening needs BEAR_HIGH_VOL_SHOCK *and* breadth_50 below this."""
+V1_MAX_SESSIONS = 252
+"""Backtest `Order.max_sessions` for a V1 lot (one trading year)."""
+TACTICAL_MAX_SESSIONS = 20
+"""Backtest `Order.max_sessions` for a V3/V5 lot. V2/V4 use `w.v24_max_sessions`."""
+TACTICAL_TARGET_MULT = 1.35
+"""Backtest execution target for V3/V5 (entry x 1.35)."""
+V24_TARGET_MULT = 2.2
+"""Backtest execution target for V2/V4 (entry x 2.2). V1 uses `w.target_multiple`."""
+HEAT_RATCHET_TRIGGER_PCT = 0.0694
+"""TIER-04 ratchet fires when open principal risk exceeds 6.94% of equity ..."""
+HEAT_RATCHET_TARGET_PCT = 0.0690
+"""... and scales every lot's risk so the book lands on 6.90%."""
+HEAT_RATCHET_CLOSE_GUARD = 0.995
+"""A ratcheted stop must sit >= 0.5% under the close, or the lot is left alone."""
+
+
+def is_bear_shock(macro_regime: str | None, breadth_50: float | None) -> bool:
+    """True when runner trails tighten to `w.bear_shock_winner_trail_pct`.
+
+    Unknown inputs answer False: the tightening is an *extra* exit, so a missing
+    macro read leaves the ordinary stage trail in force rather than inventing a shock.
+
+    >>> is_bear_shock("BEAR_HIGH_VOL_SHOCK", 0.30), is_bear_shock("BEAR_HIGH_VOL_SHOCK", 0.40)
+    (True, False)
+    >>> is_bear_shock("SIDEWAYS_CHOP", 0.10), is_bear_shock(None, None)
+    (False, False)
+    """
+    return (
+        macro_regime == MacroRegime.BEAR_HIGH_VOL_SHOCK.value
+        and breadth_50 is not None
+        and breadth_50 < BEAR_SHOCK_MAX_BREADTH
+    )
+
+
+def trail_stop_candidate(
+    *,
+    variant: str,
+    entry: float,
+    cur_stop: float,
+    max_high: float,
+    close: float,
+    w: ChallengerWeights,
+    bear_shock: bool = False,
+) -> float | None:
+    """The raised stop for one lot, or None -- the backtest's daily trail, verbatim.
+
+    Tactical (V3/V5): once `max_high > entry * 1.04`, stop = max(entry * 1.002,
+    max_high * 0.94). Everyone else is a runner: `runner_stage_rules` picks the stage
+    trail (17% early, 12% past Target-1), tightened to `w.bear_shock_winner_trail_pct`
+    in a bear shock, armed only above `entry * (1 + w.trail_activate_gain_pct)`.
+
+    Two guards from the backtest, both of which prevent a trail from becoming an exit:
+    the candidate must be strictly above `cur_stop` (stops only ever rise), and below
+    `close * 0.998` (a stop at or above the price would fill on the next print).
+    `max_high` is the highest high since entry; `close` the price it is judged against
+    (the session close at EOD, the 15-minute bar close intraday).
+
+    >>> from ta_quant.weights import load_challenger_weights
+    >>> w = load_challenger_weights()
+    >>> trail_stop_candidate(variant="V3", entry=100.0, cur_stop=94.0, max_high=110.0, close=108.0, w=w)
+    103.4
+    >>> trail_stop_candidate(variant="V5", entry=100.0, cur_stop=94.0, max_high=105.0, close=104.0, w=w)
+    100.2
+    >>> trail_stop_candidate(variant="V3", entry=100.0, cur_stop=94.0, max_high=103.9, close=103.0, w=w) is None
+    True
+    >>> trail_stop_candidate(variant="V1", entry=100.0, cur_stop=92.0, max_high=120.0, close=118.0, w=w)
+    99.6
+    >>> trail_stop_candidate(variant="V1", entry=100.0, cur_stop=92.0, max_high=120.0, close=118.0, w=w, bear_shock=True)
+    109.2
+    >>> trail_stop_candidate(variant="V1", entry=100.0, cur_stop=92.0, max_high=120.0, close=109.3, w=w, bear_shock=True) is None
+    True
+    """
+    if entry <= 0 or max_high <= 0:
+        return None
+    if variant in TACTICAL_VARIANTS:
+        if max_high <= entry * (1.0 + TACTICAL_TRAIL_ACTIVATE_GAIN):
+            return None
+        cs = max(round(entry * TACTICAL_BREAKEVEN_MULT, 2), round(max_high * (1.0 - TACTICAL_TRAIL_PCT), 2))
+    else:
+        if max_high <= entry * (1.0 + w.trail_activate_gain_pct):
+            return None
+        stage_tr, _ = runner_stage_rules(entry, cur_stop, max_high, w)
+        eff = min(stage_tr, w.bear_shock_winner_trail_pct) if bear_shock else stage_tr
+        cs = round(max_high * (1.0 - eff), 2)
+    if cs > cur_stop and cs < close * TRAIL_CLOSE_GUARD:
+        return cs
+    return None
+
+
+def max_hold_sessions(variant: str, w: ChallengerWeights) -> int:
+    """The backtest's `Order.max_sessions` for a lot of `variant`.
+
+    Counted in the symbol's own sessions, not calendar days: the PaperBroker time stop
+    fires on the bar where sessions held reaches this (filled at that bar's close).
+
+    >>> from ta_quant.weights import load_challenger_weights
+    >>> w = load_challenger_weights()
+    >>> max_hold_sessions("V1", w), max_hold_sessions("V3", w), max_hold_sessions("V5", w)
+    (252, 20, 20)
+    >>> max_hold_sessions("V2", w) == max_hold_sessions("V4", w) == w.v24_max_sessions
+    True
+    """
+    if variant in TACTICAL_VARIANTS:
+        return TACTICAL_MAX_SESSIONS
+    if variant in ("V2", "V4"):
+        return int(w.v24_max_sessions)
+    return V1_MAX_SESSIONS
+
+
+def exec_target_multiple(variant: str, w: ChallengerWeights) -> float:
+    """Execution-target multiple of entry, per variant, as the backtest places it.
+
+    >>> from ta_quant.weights import load_challenger_weights
+    >>> w = load_challenger_weights()
+    >>> exec_target_multiple("V3", w), exec_target_multiple("V4", w), exec_target_multiple("V1", w) == w.target_multiple
+    (1.35, 2.2, True)
+    """
+    if variant in TACTICAL_VARIANTS:
+        return TACTICAL_TARGET_MULT
+    if variant in ("V2", "V4"):
+        return V24_TARGET_MULT
+    return float(w.target_multiple)
+
+
+def effective_exec_target(
+    *, variant: str, horizon: str, entry: float, stored_target: float, w: ChallengerWeights
+) -> float:
+    """The target a held lot is actually exited at, identically at EOD and intraday.
+
+    Rows written before execution targets were stored per variant carry the card's
+    display milestone (+15..35%) for a V1 POSITIONAL runner; the backtest rides those
+    to `w.target_multiple`. Lifting them here (never lowering) is what the intraday
+    monitor always did; doing it in only one path made the same lot exit at the
+    display target at EOD and run on intraday.
+
+    >>> from ta_quant.weights import load_challenger_weights
+    >>> w = load_challenger_weights()
+    >>> effective_exec_target(variant="V1", horizon="POSITIONAL", entry=100.0, stored_target=130.0, w=w) == 100.0 * w.target_multiple
+    True
+    >>> effective_exec_target(variant="V3", horizon="SWING", entry=100.0, stored_target=135.0, w=w)
+    135.0
+    """
+    if variant == "V1" and horizon == "POSITIONAL" and entry > 0:
+        return max(stored_target, round(entry * w.target_multiple, 2))
+    return stored_target
+
+
+def heat_ratchet_stops(
+    positions: Sequence[Position], equity: float
+) -> dict[str, float]:
+    """TIER-04 principal-heat ratchet: `{symbol: new_stop}` for lots it tightens.
+
+    The backtest's block, verbatim: open principal risk is `max(0, min(entry, close)
+    - stop) * qty`; if it exceeds 6.94% of equity every lot's stop distance (from
+    `min(entry, close)`) is scaled so the book lands on 6.90%. A lot is skipped when
+    the scaled stop would not rise or would sit within 0.5% of the close -- the
+    ratchet trims risk, it must not liquidate the book. The trigger is a hair above
+    the target so a book already at the target does not ratchet every night on
+    rounding. `Position.last` must be the session close (Step 1 marks it so).
+
+    >>> from datetime import date
+    >>> p = lambda s, e, l, st: Position(symbol=s, industry="X", qty=100, entry=e, last=l, stop=st, opened=date(2026, 1, 1))
+    >>> heat_ratchet_stops([p("A", 100.0, 100.0, 80.0), p("B", 100.0, 110.0, 85.0)], 40_000.0)
+    {'A': 84.23, 'B': 88.17}
+    >>> heat_ratchet_stops([p("A", 100.0, 100.0, 95.0)], 50_000.0)
+    {}
+    """
+    if equity <= 0 or not positions:
+        return {}
+    open_risk = sum(max(0.0, min(p.entry, p.last) - p.stop) * p.qty for p in positions)
+    if open_risk <= HEAT_RATCHET_TRIGGER_PCT * equity:
+        return {}
+    scale = (HEAT_RATCHET_TARGET_PCT * equity) / open_risk
+    out: dict[str, float] = {}
+    for p in positions:
+        ref_p = min(p.entry, p.last)
+        if ref_p <= p.stop:
+            continue
+        ns = round(ref_p - (ref_p - p.stop) * scale, 2)
+        if ns > p.stop and ns < p.last * HEAT_RATCHET_CLOSE_GUARD:
+            out[p.symbol] = ns
+    return out
+
+
+def live_macro_state(
+    ch: GuardedClient, a: AsOf, d: date, bars: pl.DataFrame
+) -> tuple[str | None, float | None]:
+    """`(macro_regime, breadth_50)` on session `d`, built the way the backtest builds it.
+
+    Index (Nifty 500) and India VIX bars are read through the PIT guard at the run's
+    as-of; breadth is the share of liquid EQ names (max 20d turnover >= Rs 3 cr, the
+    backtest's eligibility screen) with a 21-day return whose close is above their
+    50-day mean on `d`. Any failure answers `(None, None)`, which `is_bear_shock`
+    treats as "no shock" -- the bear tightening is withheld, never guessed.
+
+    Known gap: the backtest's breadth panel also admits index members below the
+    turnover screen; `step_paper_book` is not handed the membership frame, so live
+    breadth is over the turnover-eligible names only.
+    """
+    try:
+        idx = ch.query_df(build_pit_query(
+            "md.index_1d", a, columns="d, index_name, open, high, low, close",
+            where=f"index_name = '{BENCHMARK_INDEX}' AND d <= '{d}'", order_by="d",
+        ), a)
+        if idx is None or idx.is_empty():
+            return None, None
+        try:
+            vix = ch.query_df(build_pit_query(
+                "md.index_1d", a, columns="d, index_name, close",
+                where=f"index_name = 'India VIX' AND d <= '{d}'", order_by="d",
+            ), a)
+        except Exception:  # noqa: BLE001 - VIX percentile defaults to 50 without it
+            vix = None
+        breadth = _breadth_50(bars, d)
+        mdf = classify_macro_regime_panel(
+            idx, vix, breadth_by_date={d: breadth} if breadth is not None else None,
+            index_name=BENCHMARK_INDEX,
+        )
+        row = mdf.filter(pl.col("d") == d)
+        if row.is_empty():
+            return None, None
+        return str(row["macro_regime"][0]), breadth
+    except Exception as e:  # noqa: BLE001
+        log.warning("macro regime unavailable (%s); bear-shock trail tightening withheld", e)
+        return None, None
+
+
+def _breadth_50(bars: pl.DataFrame, d: date) -> float | None:
+    need = {"d", "symbol", "close"}
+    if bars is None or bars.is_empty() or not need <= set(bars.columns):
+        return None
+    b = bars.filter(pl.col("d") <= d)
+    if "series" in b.columns:
+        b = b.filter(pl.col("series") == "EQ")
+    if "turnover" in b.columns:
+        b = b.with_columns(pl.col("turnover").rolling_mean(20).over("symbol").alias("_adtv20"))
+        liquid = b.group_by("symbol").agg(pl.col("_adtv20").max().alias("_m")).filter(pl.col("_m") >= 3e7)
+        b = b.filter(pl.col("symbol").is_in(liquid["symbol"].to_list()))
+    b = b.sort(["symbol", "d"]).with_columns(
+        pl.col("close").rolling_mean(50).over("symbol").alias("_sma50"),
+        (pl.col("close") / pl.col("close").shift(21).over("symbol") - 1.0).alias("_ret21"),
+    )
+    today = b.filter((pl.col("d") == d) & pl.col("_sma50").is_not_null() & pl.col("_ret21").is_not_null())
+    if today.is_empty():
+        return None
+    return float((today["close"] > today["_sma50"]).mean())
+
+
+def _stop_paths(
+    events_df: pl.DataFrame, lots: Mapping[str, date]
+) -> dict[str, tuple[float | None, list[tuple[date, float]]]]:
+    """Per held symbol: `(entry_stop, [(d_raised, new_stop), ...])` from the ledger.
+
+    Step 1 replays every bar since the lot opened, every night. Testing all of them
+    against TODAY's stop is a look-back stop-out: a stop trailed up to 105 tonight
+    would "hit" on a bar from last week whose low was 100 when the stop was 90 --
+    an exit the book could never have had, dated in the past. The backtest checks
+    each bar once, against the stop resting at that time. The ledger already holds
+    that history (ENTRY_FILL.stop, STOP_TRAILED.new_stop with the session `d` it was
+    raised on), so it is reconstructed here instead of adding a column.
+    """
+    out: dict[str, tuple[float | None, list[tuple[date, float]]]] = {}
+    if events_df is None or events_df.is_empty() or not lots:
+        return out
+    kinds = {EventKind.ENTRY_FILL.value, EventKind.STOP_TRAILED.value}
+    for r in events_df.filter(pl.col("kind").is_in(list(kinds))).iter_rows(named=True):
+        try:
+            pl_ = r["payload"]
+            p = json.loads(pl_) if isinstance(pl_, str) else dict(pl_)
+            sym = str(p.get("symbol") or "")
+            if sym not in lots or not p.get("d"):
+                continue
+            ev_d = _as_date(p["d"])
+            opened = lots[sym]
+            if ev_d < opened:
+                continue  # a previous holding of the same name
+            entry_stop, raises = out.get(sym, (None, []))
+            if r["kind"] == EventKind.ENTRY_FILL.value:
+                if ev_d == opened and p.get("stop") is not None:
+                    entry_stop = float(p["stop"])
+            elif p.get("new_stop") is not None:
+                raises = [*raises, (ev_d, float(p["new_stop"]))]
+            out[sym] = (entry_stop, raises)
+        except Exception as e:  # noqa: BLE001 - a malformed payload just loses history
+            log.debug("skipping unreadable ledger payload in stop history: %s", e)
+            continue
+    return out
+
+
+def _stop_in_force(
+    bar_d: date, cur_stop: float, path: tuple[float | None, list[tuple[date, float]]] | None
+) -> float:
+    """The stop resting during session `bar_d`: entry stop plus every raise made on an
+    earlier session, never above the current stop. No ledger history -> current stop
+    (the old behaviour, so a book with no events is never managed more loosely).
+
+    >>> from datetime import date
+    >>> path = (90.0, [(date(2026, 1, 5), 95.0), (date(2026, 1, 7), 99.0)])
+    >>> [_stop_in_force(date(2026, 1, n), 99.0, path) for n in (5, 6, 7, 8)]
+    [90.0, 95.0, 95.0, 99.0]
+    >>> _stop_in_force(date(2026, 1, 6), 99.0, None)
+    99.0
+    """
+    if path is None or path[0] is None:
+        return cur_stop
+    entry_stop, raises = path
+    s = max([entry_stop, *(ns for rd, ns in raises if rd < bar_d)])
+    return min(s, cur_stop)
 
 
 #: ADR-0004: the index regime + REG-01 bear block was tested out of sample
@@ -289,49 +742,112 @@ def _persist_regime(ch: GuardedClient, series: pl.DataFrame, d: date, a: AsOf) -
         log.warning("could not persist regime: %s", e)
 
 
+def _execute_single_session(
+    ch: GuardedClient,
+    day: date,
+    *,
+    equity: float = 500_000.0,
+    replay: bool = False,
+) -> RunResult:
+    a = as_of_for(day) if replay else AsOf(datetime.now(UTC))
+    bars, members = load_panel_inputs(ch, day, a=a)
+    log.info("as_of=%s bars=%d members=%d session=%s",
+             a.sql(), bars.height, members.height, day)
+    pf = current_portfolio(ch, equity=equity, as_of=a)
+    surv_syms, _ = load_surveillance_symbols(ch, day, a)
+    n_sessions = int(bars["d"].n_unique()) if not bars.is_empty() else 0
+    cfg = (
+        replace(DEFAULT, min_listed_sessions=max(20, int(n_sessions * 0.9)))
+        if 0 < n_sessions < DEFAULT.min_listed_sessions
+        else DEFAULT
+    )
+    index_regime = load_index_regime(ch, day, a)
+    res = run_nightly(
+        bars,
+        members,
+        d=day,
+        portfolio=pf,
+        cfg=cfg,
+        as_of=a.ts,
+        surveillance_symbols=surv_syms,
+        index_regime=index_regime,
+        entry_block=LIVE_ENTRY_BLOCK,
+        strategy_version=LIVE_STRATEGY_VERSION if not replay else "v1",
+    )
+    persist(ch, res)
+    if not replay:
+        _persist_regime(ch, index_regime, day, a)
+    try:
+        step_paper_book(ch, res, bars, auto_buy=True)
+    except Exception as e:  # noqa: BLE001
+        log.error("step_paper_book failed: %s", e)
+    return res
+
+
+def pending_sessions(ch: GuardedClient, latest_d: date) -> list[date]:
+    """Return ingested market sessions after the last completed nightly run up to `latest_d`.
+
+    Only catches up sessions chronologically forward from `max(d)` in
+    `ev.recommendations` (`max_d < d <= latest_d`, or `[latest_d]` when `latest_d`
+    already ran) so historical gaps earlier than already-opened live positions
+    are never executed out-of-order against today's book.
+    """
+    try:
+        rec_span_df = ch.query_df(
+            "SELECT min(d) AS min_d, max(d) AS max_d FROM ev.recommendations "
+            "WHERE knowledge_time <= '2099-01-01 00:00:00'"
+        )
+        has_recs = (
+            not rec_span_df.is_empty()
+            and rec_span_df["max_d"][0] is not None
+            and rec_span_df["max_d"][0] > date(1970, 1, 2)
+        )
+        if not has_recs:
+            return [latest_d]
+
+        max_rec_d = rec_span_df["max_d"][0]
+        if max_rec_d >= latest_d:
+            return [latest_d]
+
+        floor_d = max(max_rec_d, latest_d - timedelta(days=30))
+        bar_dates_df = ch.query_df(
+            f"SELECT DISTINCT d FROM md.bars_1d "
+            f"WHERE d > '{floor_d}' AND d <= '{latest_d}' "
+            f"AND knowledge_time <= '2099-01-01 00:00:00' ORDER BY d ASC"
+        )
+        todo = sorted(bar_dates_df["d"].to_list()) if not bar_dates_df.is_empty() else [latest_d]
+        if latest_d not in todo:
+            todo.append(latest_d)
+        return todo
+    except Exception as e:  # noqa: BLE001
+        log.warning("could not determine pending sessions (%s); running %s only", e, latest_d)
+        return [latest_d]
+
+
 def execute_nightly(
     d: date | None = None, *, equity: float = 500_000.0, replay: bool = False
 ) -> RunResult:
-    """Run tonight's screen.
+    """Run tonight's screen (and backfill any prior missed/failed sessions first).
 
     `replay=True` pins the decision instant to the session's own 18:30 IST, so
     a past day is reconstructed with only what was knowable then. The default
-    is a LIVE run, whose decision instant is now.
+    is a LIVE run, whose decision instant is now. When `d is None` and not
+    replaying, any ingested sessions before the latest session that have no
+    recorded run are executed first in chronological order.
     """
     with GuardedClient() as ch:
-        day = d or latest_session(ch)
-        a = as_of_for(day) if replay else AsOf(datetime.now(UTC))
-        bars, members = load_panel_inputs(ch, day, a=a)
-        log.info("as_of=%s bars=%d members=%d session=%s",
-                 a.sql(), bars.height, members.height, day)
-        pf = current_portfolio(ch, equity=equity)
-        surv_syms, _ = load_surveillance_symbols(ch, day, a)
-        n_sessions = int(bars["d"].n_unique()) if not bars.is_empty() else 0
-        cfg = (
-            replace(DEFAULT, min_listed_sessions=max(20, int(n_sessions * 0.9)))
-            if 0 < n_sessions < DEFAULT.min_listed_sessions
-            else DEFAULT
+        target_day = d or latest_session(ch)
+        sessions_to_run = (
+            [target_day]
+            if (d is not None or replay)
+            else pending_sessions(ch, target_day)
         )
-        index_regime = load_index_regime(ch, day, a)
-        res = run_nightly(
-            bars,
-            members,
-            d=day,
-            portfolio=pf,
-            cfg=cfg,
-            as_of=a.ts,
-            surveillance_symbols=surv_syms,
-            index_regime=index_regime,
-            entry_block=LIVE_ENTRY_BLOCK,
-            strategy_version=LIVE_STRATEGY_VERSION if not replay else "v1",
-        )
-        persist(ch, res)
-        if not replay:
-            _persist_regime(ch, index_regime, day, a)
-        try:
-            step_paper_book(ch, res, bars, auto_buy=True)
-        except Exception as e:  # noqa: BLE001
-            log.error("step_paper_book failed: %s", e)
+        res: RunResult | None = None
+        for session_d in sessions_to_run:
+            if session_d != target_day:
+                log.info("backfilling missed nightly session %s before %s", session_d, target_day)
+            res = _execute_single_session(ch, session_d, equity=equity, replay=replay)
+        assert res is not None
         return res
 
 
@@ -507,6 +1023,7 @@ def step_paper_book(
     """Advance the paper trading book: mark MTM, resolve exits on daily bars,
     auto-enter BUY recommendations, and record equity daily snapshot."""
     # 0. Read existing ev.ledger_events for hash-chain continuity
+    events_df = pl.DataFrame()
     try:
         events_df = ch.query_df(
             "SELECT seq, ts, run_id, kind, payload, prev_hash, hash "
@@ -547,66 +1064,136 @@ def step_paper_book(
         else {}
     )
 
-    # Step 1: Mark-to-market & Stop/Target exits on res.d
+    # Variant-aware management inputs, all read once per run at the run's own as-of.
+    # The backtest manages each lot by its variant (`lot_var`), on the macro regime of
+    # the session; the live book must use the same inputs or it is a different strategy.
+    w_mv = load_challenger_weights()
+    a_run = AsOf(res.as_of)
+    entry_reasons = load_entry_reasons(ch, a_run, ((p["symbol"], p["opened"]) for p in open_pos))
+    macro_reg, breadth_50 = live_macro_state(ch, a_run, res.d, bars) if open_pos else (None, None)
+    bear_shock = is_bear_shock(macro_reg, breadth_50)
+    stop_paths = _stop_paths(
+        events_df,
+        {str(p["symbol"]): _as_date(p["opened"]) for p in open_pos},
+    )
+
+    # Step 1: Mark-to-market & Stop/Target exits across any unresolved sessions (opened < d <= res.d)
     exited_symbols: set[str] = set()
     for pos in open_pos:
         symbol = str(pos["symbol"])
-        bars_today = bars.filter((pl.col("d") == res.d) & (pl.col("symbol") == symbol))
-        if bars_today.is_empty():
+        opened_d = _as_date(pos["opened"])
+        pos_bars = (
+            bars.filter(
+                (pl.col("symbol") == symbol)
+                & (pl.col("d") > opened_d)
+                & (pl.col("d") <= res.d)
+            )
+            .sort("d")
+        )
+        if pos_bars.is_empty():
             continue
-        bar = bars_today.to_dicts()[0]
-        bar_low = float(bar["low"])
-        bar_high = float(bar["high"])
-        bar_close = float(bar["close"])
+
         pos_stop = float(pos["stop"])
-        pos_target = float(pos.get("target") or 0.0)
         pos_entry = float(pos["entry"])
         pos_qty = int(pos["qty"])
         rec = rec_map.get(symbol)
-
-        opened_d = (
-            pos["opened"]
-            if isinstance(pos["opened"], date)
-            else datetime.strptime(str(pos["opened"]), "%Y-%m-%d").date()
+        pos_horizon = str(pos.get("horizon") or "SWING")
+        pos_sleeve = str(pos.get("sleeve") or "")
+        variant = variant_of(pos_sleeve, entry_reasons.get((symbol, opened_d)))
+        # Holding limit in the symbol's own sessions, per variant, exactly the
+        # PaperBroker time stop the backtest's Order.max_sessions drives (V1 252,
+        # V3/V5 20, V2/V4 w.v24_max_sessions). The old 365/14/2 calendar-day rule held
+        # a V3 swing lot ~10 sessions where the backtest held it 20, and a V2 lot a
+        # year where the backtest held it 42 sessions.
+        max_sessions = max_hold_sessions(variant, w_mv)
+        pos_target = effective_exec_target(
+            variant=variant, horizon=pos_horizon, entry=pos_entry,
+            stored_target=float(pos.get("target") or 0.0), w=w_mv,
         )
-        holding_days = (res.d - opened_d).days
+        stop_path = stop_paths.get(symbol)
 
         exited = False
         exit_price = 0.0
+        exit_d = res.d
         barrier_hit = ""
+        exit_note = ""
+        last_close = float(pos["last"])
+        last_bar_d: date | None = None
+        max_high = 0.0
 
-        pos_horizon = str(pos.get("horizon") or "SWING")
-        max_cal_days = 365 if pos_horizon == "POSITIONAL" else (2 if pos_horizon == "INTRADAY" else 14)
+        # `opened` is the decision session (entered at its close), so the first bar
+        # here is the backtest's fill session -- sessions_held 1 -- and the k-th bar
+        # is k sessions held. The broker's `sessions_held + 1 >= max_sessions` check
+        # on the bar after k-1 held sessions is therefore `k >= max_sessions` here.
+        for k, bar in enumerate(pos_bars.to_dicts(), start=1):
+            bar_d = _as_date(bar["d"])
+            bar_low = float(bar["low"])
+            bar_high = float(bar["high"])
+            bar_close = float(bar["close"])
+            last_close = bar_close
+            last_bar_d = bar_d
+            max_high = max(max_high, bar_high)
+            # Each bar is tested against the stop resting on THAT session (see
+            # `_stop_paths`), never tonight's trailed stop applied to last week.
+            bar_stop = _stop_in_force(bar_d, pos_stop, stop_path)
 
-        # Same-bar precedence: stop first (pessimistic, Invariant I-14)
-        if bar_low <= pos_stop:
-            exited = True
-            exit_price = pos_stop
-            barrier_hit = "DOWN"
-        elif pos_target > 0 and bar_high >= pos_target:
-            exited = True
-            exit_price = pos_target
-            barrier_hit = "UP"
-        elif rec and rec.get("action") == "SELL":
-            exited = True
-            exit_price = bar_close
-            afford_note = str(rec.get("afford_note") or "")
-            if "TIME_STOP" in afford_note:
-                barrier_hit = "VERTICAL"
-            elif "TARGET_REACHED" in afford_note:
-                barrier_hit = "UP"
-            elif "ROTATE" in afford_note:
-                barrier_hit = "ROTATE"
-            elif "STOP_DISCIPLINE" in afford_note:
+            # Same-bar precedence: stop first (pessimistic, Invariant I-14)
+            if bar_low <= bar_stop:
+                exited = True
+                exit_price, gapped = stop_exit_price(bar_stop, float(bar.get("open") or bar_stop))
+                exit_d = bar_d
                 barrier_hit = "DOWN"
-            elif "TREND_REVERSAL" in afford_note:
-                barrier_hit = "SIGNAL_SELL"
-            else:
-                barrier_hit = "SIGNAL_SELL"
-        elif holding_days >= max_cal_days:
-            exited = True
-            exit_price = bar_close
-            barrier_hit = "VERTICAL"
+                exit_note = (
+                    f"gap through stop on {bar_d}: open {exit_price} <= stop {bar_stop}, filled at open"
+                    if gapped
+                    else f"stop hit on {bar_d}: day low {bar_low} <= stop {bar_stop}, filled at stop"
+                )
+                break
+            elif pos_target > 0 and bar_high >= pos_target:
+                # PaperBroker order: a session that OPENS above the target fills at the
+                # open (GAP_TARGET), else at the target -- the mirror of gap-through-stop.
+                bar_open = float(bar.get("open") or 0.0)
+                exited = True
+                exit_price = max(bar_open, pos_target)
+                exit_d = bar_d
+                barrier_hit = "UP"
+                exit_note = (
+                    f"gap above target on {bar_d}: open {bar_open} >= target {pos_target}, filled at open"
+                    if bar_open >= pos_target
+                    else f"target hit on {bar_d}: day high {bar_high} >= target {pos_target}, filled at target"
+                )
+                break
+            elif bar_d == res.d and rec and rec.get("action") == "SELL":
+                exited = True
+                exit_price = bar_close
+                exit_d = bar_d
+                afford_note = str(rec.get("afford_note") or "")
+                exit_note = f"auto-exit at close on recommendation: {afford_note or 'SELL'}"
+                # No TARGET_REACHED -> UP mapping: had the target been touched the
+                # branch above would have fired. A close-out at the close is a
+                # signal exit, and labelling it UP told the learning loop (and the
+                # UI) that a barrier was hit when it was not.
+                if "TIME_STOP" in afford_note:
+                    barrier_hit = "VERTICAL"
+                elif "ROTATE" in afford_note:
+                    barrier_hit = "ROTATE"
+                elif "STOP_DISCIPLINE" in afford_note:
+                    barrier_hit = "DOWN"
+                elif "TREND_REVERSAL" in afford_note:
+                    barrier_hit = "SIGNAL_SELL"
+                else:
+                    barrier_hit = "SIGNAL_SELL"
+                break
+            elif k >= max_sessions:
+                exited = True
+                exit_price = bar_close
+                exit_d = bar_d
+                barrier_hit = "VERTICAL"
+                exit_note = (
+                    f"time stop on {bar_d}: {variant} held {k} sessions "
+                    f"(limit {max_sessions}), filled at close"
+                )
+                break
 
         if exited:
             costs = compute_costs(pos_entry * pos_qty, exit_price * pos_qty, ProductType.DELIVERY).total
@@ -645,17 +1232,16 @@ def step_paper_book(
 
             risk_unit = (pos_entry - pos_stop) if (pos_entry - pos_stop) > 0 else 1.0
             r_multiple = round((exit_price - pos_entry) / risk_unit, 4)
-            opened_d = pos["opened"] if isinstance(pos["opened"], date) else datetime.strptime(str(pos["opened"]), "%Y-%m-%d").date()
-            holding_days = (res.d - opened_d).days
+            holding_days = (exit_d - opened_d).days
 
             outcome_df = pl.DataFrame([{
-                "rec_id": f"P-{symbol}-{res.d}",
+                "rec_id": f"P-{symbol}-{exit_d}",
                 "symbol": symbol,
                 "arm": "DETERMINISTIC",
                 "horizon": str(pos.get("horizon") or "SWING"),
                 "entry_date": opened_d,
                 "entry_price": pos_entry,
-                "exit_date": res.d,
+                "exit_date": exit_d,
                 "exit_price": exit_price,
                 "barrier_hit": barrier_hit,
                 "r_multiple": r_multiple,
@@ -701,7 +1287,7 @@ def step_paper_book(
                 run_id=res.run_id,
                 kind=EventKind.EXIT_FILL,
                 payload={
-                    "d": str(res.d),
+                    "d": str(exit_d),
                     "symbol": symbol,
                     "side": "SELL",
                     "qty": pos_qty,
@@ -710,7 +1296,7 @@ def step_paper_book(
                     "cost_rupees": round(costs, 2),
                     "pnl_rupees": pnl_rupees,
                     "barrier_hit": barrier_hit,
-                    "note": f"paper position closed on {barrier_hit}",
+                    "note": exit_note,
                 },
                 prev_hash=curr_prev_hash,
             )
@@ -720,43 +1306,63 @@ def step_paper_book(
             exited_symbols.add(symbol)
         else:
             effective_stop = pos_stop
+            trail_notes: list[str] = []
             if rec and rec.get("action") == "HOLD":
                 rec_stop = float(rec.get("stop") or 0.0)
-                if rec_stop > pos_stop:
-                    event = LedgerEvent.create(
-                        seq=curr_seq,
-                        ts=res.as_of,
-                        run_id=res.run_id,
-                        kind=EventKind.STOP_TRAILED,
-                        payload={
-                            "d": str(res.d),
-                            "symbol": symbol,
-                            "prev_stop": pos_stop,
-                            "new_stop": rec_stop,
-                            "note": f"trailing stop raised to {rec_stop}",
-                        },
-                        prev_hash=curr_prev_hash,
-                    )
-                    ch.insert_df("ev.ledger_events", events_to_df([event]))
-                    curr_seq += 1
-                    curr_prev_hash = event.hash
+                if rec_stop > effective_stop:
                     effective_stop = rec_stop
+                    trail_notes.append(f"HOLD card stop {rec_stop}")
+            # The backtest's daily trail, run on tonight's close only (as the backtest
+            # does, after the session's exits) and only when the lot has a bar today --
+            # the backtest skips a lot whose bar is missing. `max_high` is the highest
+            # high since entry; `cur_stop` is the stop resting before tonight, as
+            # `runner_stage_rules` reads `lot.stop` before the update.
+            if last_bar_d == res.d:
+                cand = trail_stop_candidate(
+                    variant=variant, entry=pos_entry, cur_stop=pos_stop, max_high=max_high,
+                    close=last_close, w=w_mv, bear_shock=bear_shock,
+                )
+                if cand is not None and cand > effective_stop:
+                    effective_stop = cand
+                    trail_notes.append(
+                        f"{variant} {'tactical 6%' if variant in TACTICAL_VARIANTS else 'runner'} trail "
+                        f"off high {max_high}{' (bear-shock tightened)' if bear_shock and variant not in TACTICAL_VARIANTS else ''}"
+                    )
+            if effective_stop > pos_stop:
+                event = LedgerEvent.create(
+                    seq=curr_seq,
+                    ts=res.as_of,
+                    run_id=res.run_id,
+                    kind=EventKind.STOP_TRAILED,
+                    payload={
+                        "d": str(res.d),
+                        "symbol": symbol,
+                        "prev_stop": pos_stop,
+                        "new_stop": effective_stop,
+                        "variant": variant,
+                        "note": f"trailing stop raised to {effective_stop}: " + "; ".join(trail_notes),
+                    },
+                    prev_hash=curr_prev_hash,
+                )
+                ch.insert_df("ev.ledger_events", events_to_df([event]))
+                curr_seq += 1
+                curr_prev_hash = event.hash
 
-            if bar_close != float(pos["last"]) or effective_stop != pos_stop:
+            if last_close != float(pos["last"]) or effective_stop != pos_stop:
                 pos_update_df = pl.DataFrame([{
                     "as_of": res.as_of,
                     "symbol": symbol,
                     "industry": str(pos.get("industry") or ""),
                     "qty": pos_qty,
                     "entry": pos_entry,
-                    "last": bar_close,
+                    "last": last_close,
                     "stop": effective_stop,
                     "target": pos_target,
                     "opened": pos["opened"],
                     "horizon": str(pos.get("horizon") or "SWING"),
                     "sleeve": str(pos.get("sleeve") or "MOMENTUM_BREAKOUT"),
                     "status": "OPEN",
-                    "pnl": round((bar_close - pos_entry) * pos_qty, 2),
+                    "pnl": round((last_close - pos_entry) * pos_qty, 2),
                 }], schema={
                     "as_of": pl.Datetime("ms", "UTC"),
                     "symbol": pl.Utf8,
@@ -792,8 +1398,6 @@ def step_paper_book(
                 afford_note = str(rec.get("afford_note") or "")
                 if "TIME_STOP" in afford_note:
                     barrier_hit = "VERTICAL"
-                elif "TARGET_REACHED" in afford_note:
-                    barrier_hit = "UP"
                 elif "ROTATE" in afford_note:
                     barrier_hit = "ROTATE"
                 elif "STOP_DISCIPLINE" in afford_note:
@@ -913,6 +1517,73 @@ def step_paper_book(
                 curr_prev_hash = event.hash
                 exited_symbols.add(symbol)
 
+    # Step 1.6: TIER-04 daily principal heat stop ratchet on surviving open positions.
+    # `heat_ratchet_stops` is the backtest's block verbatim (trigger 6.94%, scale to
+    # 6.90%, ref min(entry, close), new stop < close * 0.995). The previous live code
+    # used `risk.clamp_portfolio_principal_heat` at the entry cap (6.85%), with ceil
+    # rounding and no close guard -- it ratcheted earlier and could set a stop a paisa
+    # under the close, which the backtest never does.
+    try:
+        pf_mid = current_portfolio(ch, as_of=a_run)
+        new_stops = heat_ratchet_stops(pf_mid.positions, pf_mid.equity)
+        if new_stops:
+            clamp_ts = res.as_of + timedelta(milliseconds=1)
+            for orig_p in pf_mid.positions:
+                if orig_p.symbol not in new_stops:
+                    continue
+                new_p = replace(orig_p, stop=new_stops[orig_p.symbol])
+                new_stop_r = round(new_p.stop, 2)
+                if new_stop_r > round(orig_p.stop, 2):
+                    pos_clamp_df = pl.DataFrame([{
+                        "as_of": clamp_ts,
+                        "symbol": new_p.symbol,
+                        "industry": new_p.industry,
+                        "qty": new_p.qty,
+                        "entry": new_p.entry,
+                        "last": new_p.last,
+                        "stop": new_stop_r,
+                        "target": new_p.target,
+                        "opened": new_p.opened,
+                        "horizon": new_p.horizon,
+                        "sleeve": new_p.sleeve or "MOMENTUM_BREAKOUT",
+                        "status": "OPEN",
+                        "pnl": round((new_p.last - new_p.entry) * new_p.qty, 2),
+                    }], schema={
+                        "as_of": pl.Datetime("ms", "UTC"),
+                        "symbol": pl.Utf8,
+                        "industry": pl.Utf8,
+                        "qty": pl.UInt32,
+                        "entry": pl.Float64,
+                        "last": pl.Float64,
+                        "stop": pl.Float64,
+                        "target": pl.Float64,
+                        "opened": pl.Date,
+                        "horizon": pl.Utf8,
+                        "sleeve": pl.Utf8,
+                        "status": pl.Utf8,
+                        "pnl": pl.Float64,
+                    })
+                    ch.insert_df("ev.positions", pos_clamp_df)
+                    event = LedgerEvent.create(
+                        seq=curr_seq,
+                        ts=clamp_ts,
+                        run_id=res.run_id,
+                        kind=EventKind.STOP_TRAILED,
+                        payload={
+                            "d": str(res.d),
+                            "symbol": new_p.symbol,
+                            "prev_stop": round(orig_p.stop, 2),
+                            "new_stop": new_stop_r,
+                            "note": "TIER-04 portfolio principal heat stop ratchet",
+                        },
+                        prev_hash=curr_prev_hash,
+                    )
+                    ch.insert_df("ev.ledger_events", events_to_df([event]))
+                    curr_seq += 1
+                    curr_prev_hash = event.hash
+    except Exception as e:  # noqa: BLE001
+        log.warning("could not apply TIER-04 heat stop ratchet: %s", e)
+
     # Step 1.8: Resolve past recommendations against historical paths for learning feedback loop
     try:
         resolved_count = resolve_past_recommendations(ch, bars, res.d, res.as_of)
@@ -921,90 +1592,128 @@ def step_paper_book(
     except Exception as e:  # noqa: BLE001
         log.warning("could not resolve past recommendations: %s", e)
 
-    # Step 2: Auto-enter tonight's BUY recommendations when auto_buy=True
+    # Step 2: Auto-enter tonight's BUY recommendations under 4-Tier Risk Engine
     if auto_buy and not res.recommendations.is_empty():
-        from ta_ledger.risk import regime_caps
-        max_new_entries = int(regime_caps(res.regime)["new"])
-        try:
-            pos_df2 = ch.query_df("SELECT as_of, symbol, opened, status FROM ev.positions")
-            if not pos_df2.is_empty():
-                open_df2 = (
-                    pos_df2.sort("as_of")
-                    .unique(subset=["symbol", "opened"], keep="last")
-                    .filter(pl.col("status") == "OPEN")
-                )
-                open_symbols = set(open_df2["symbol"].to_list())
-                new_entered = int(open_df2.filter(pl.col("opened") == res.d).height)
-            else:
-                open_symbols = set()
-                new_entered = 0
-        except Exception:  # noqa: BLE001
-            open_symbols = set()
-            new_entered = 0
+        pf_pre_buy = current_portfolio(ch, as_of=a_run)
+        max_positions = w_mv.tiered_max_positions
+        max_per_ind = w_mv.tiered_max_per_industry
+        max_ind_heat_rs = TIERED_DEFAULT.max_industry_heat_pct * pf_pre_buy.equity
+        max_port_heat_rs = w_mv.tiered_max_portfolio_heat_pct * pf_pre_buy.equity
+        avail_cash = pf_pre_buy.cash - pf_pre_buy.equity * TIERED_DEFAULT.cash_floor_pct
+
+        open_symbols = {p.symbol for p in pf_pre_buy.positions}
+        ind_counts: dict[str, int] = {}
+        ind_heat_rs: dict[str, float] = {}
+        for p in pf_pre_buy.positions:
+            ind_counts[p.industry] = ind_counts.get(p.industry, 0) + 1
+            ind_heat_rs[p.industry] = ind_heat_rs.get(p.industry, 0.0) + p.principal_risk_rupees
+        cur_heat_rs = pf_pre_buy.principal_heat
 
         for rec in res.recommendations.iter_rows(named=True):
-            if rec["action"] == "BUY" and int(rec.get("qty") or 0) > 0 and rec["symbol"] not in open_symbols:
-                if new_entered >= max_new_entries:
-                    break
-                entry_price = round((float(rec["entry_lo"]) + float(rec["entry_hi"])) / 2.0, 2)
-                qty = int(rec["qty"])
-                stop = float(rec["stop"])
-                target = float(rec.get("target") or 0.0)
+            if rec["action"] != "BUY" or int(rec.get("qty") or 0) <= 0:
+                continue
+            sym = str(rec["symbol"])
+            ind = str(rec.get("industry") or "")
+            if sym in open_symbols or len(open_symbols) >= max_positions:
+                continue
+            if ind_counts.get(ind, 0) >= max_per_ind:
+                continue
+            entry_price = round((float(rec["entry_lo"]) + float(rec["entry_hi"])) / 2.0, 2)
+            qty = int(rec["qty"])
+            stop = float(rec["stop"])
+            rec_horizon = str(rec.get("horizon") or "SWING")
+            rec_sleeve = str(rec.get("sleeve") or "MOMENTUM_BREAKOUT")
+            rec_variant = variant_of(rec_sleeve, rec.get("reasons"))
+            card_target = float(rec.get("target") or 0.0)
+            # The execution target is the backtest's per-variant order target (V1
+            # entry x w.target_multiple, V2/V4 x2.2, V3/V5 x1.35), not the card's
+            # display milestone: the card target is for the reader, the stored target
+            # is what EOD and intraday exits fire on.
+            exec_target = round(entry_price * exec_target_multiple(rec_variant, w_mv), 2)
+            notional = round(qty * entry_price, 2)
+            rec_notional = float(rec.get("notional") or 0.0)
+            # I-11: the card's qty is the sizing decision. The fill is that qty at the
+            # entry price; if it lands under the variant's floor (V1 Rs 25k, tactical
+            # Rs 20k -- the backtest's split) or above what the card sized (the card's
+            # risk/heat budgets were computed on that notional, plus the entry band),
+            # the entry is REJECTED. Never resized up into compliance.
+            floor = min_entry_notional(rec_variant)
+            if notional < floor:
+                log.info("skip BUY %s: %s fill notional Rs %.0f < Rs %.0f floor (I-11)",
+                         sym, rec_variant, notional, floor)
+                continue
+            if rec_notional > 0 and notional > rec_notional * (1.0 + w_mv.entry_band_pct) + 1.0:
+                log.info("skip BUY %s: fill notional Rs %.0f exceeds card notional Rs %.0f",
+                         sym, notional, rec_notional)
+                continue
+            trade_risk_rs = max(0.0, (entry_price - stop) * qty)
+            if (
+                notional * ENTRY_CASH_BUFFER > avail_cash
+                or ind_heat_rs.get(ind, 0.0) + trade_risk_rs > max_ind_heat_rs + 1.0
+                or cur_heat_rs + trade_risk_rs > max_port_heat_rs + 1.0
+            ):
+                continue
 
-                pos_entry_df = pl.DataFrame([{
-                    "as_of": res.as_of,
-                    "symbol": rec["symbol"],
-                    "industry": str(rec.get("industry") or ""),
+            pos_entry_df = pl.DataFrame([{
+                "as_of": res.as_of,
+                "symbol": sym,
+                "industry": ind,
+                "qty": qty,
+                "entry": entry_price,
+                "last": entry_price,
+                "stop": stop,
+                "target": exec_target,
+                "opened": res.d,
+                "horizon": rec_horizon,
+                "sleeve": rec_sleeve,
+                "status": "OPEN",
+                "pnl": 0.0,
+            }], schema={
+                "as_of": pl.Datetime("ms", "UTC"),
+                "symbol": pl.Utf8,
+                "industry": pl.Utf8,
+                "qty": pl.UInt32,
+                "entry": pl.Float64,
+                "last": pl.Float64,
+                "stop": pl.Float64,
+                "target": pl.Float64,
+                "opened": pl.Date,
+                "horizon": pl.Utf8,
+                "sleeve": pl.Utf8,
+                "status": pl.Utf8,
+                "pnl": pl.Float64,
+            })
+            ch.insert_df("ev.positions", pos_entry_df)
+
+            event = LedgerEvent.create(
+                seq=curr_seq,
+                ts=res.as_of,
+                run_id=res.run_id,
+                kind=EventKind.ENTRY_FILL,
+                payload={
+                    "d": str(res.d),
+                    "symbol": sym,
+                    "side": "BUY",
                     "qty": qty,
-                    "entry": entry_price,
-                    "last": entry_price,
+                    "price": entry_price,
+                    "notional": notional,
                     "stop": stop,
-                    "target": target,
-                    "opened": res.d,
-                    "horizon": str(rec.get("horizon") or "SWING"),
-                    "sleeve": str(rec.get("sleeve") or "MOMENTUM_BREAKOUT"),
-                    "status": "OPEN",
-                    "pnl": 0.0,
-                }], schema={
-                    "as_of": pl.Datetime("ms", "UTC"),
-                    "symbol": pl.Utf8,
-                    "industry": pl.Utf8,
-                    "qty": pl.UInt32,
-                    "entry": pl.Float64,
-                    "last": pl.Float64,
-                    "stop": pl.Float64,
-                    "target": pl.Float64,
-                    "opened": pl.Date,
-                    "horizon": pl.Utf8,
-                    "sleeve": pl.Utf8,
-                    "status": pl.Utf8,
-                    "pnl": pl.Float64,
-                })
-                ch.insert_df("ev.positions", pos_entry_df)
-                open_symbols.add(rec["symbol"])
-
-                event = LedgerEvent.create(
-                    seq=curr_seq,
-                    ts=res.as_of,
-                    run_id=res.run_id,
-                    kind=EventKind.ENTRY_FILL,
-                    payload={
-                        "d": str(res.d),
-                        "symbol": rec["symbol"],
-                        "side": "BUY",
-                        "qty": qty,
-                        "price": entry_price,
-                        "notional": round(qty * entry_price, 2),
-                        "stop": stop,
-                        "target": target,
-                        "note": "auto-executed BUY recommendation",
-                    },
-                    prev_hash=curr_prev_hash,
-                )
-                ch.insert_df("ev.ledger_events", events_to_df([event]))
-                curr_seq += 1
-                curr_prev_hash = event.hash
-                new_entered += 1
+                    "target": card_target,
+                    "exec_target": exec_target,
+                    "variant": rec_variant,
+                    "rec_notional": rec_notional,
+                    "note": f"auto-executed BUY ({rec.get('afford_note') or 'MetaVoter 4-Tier Risk'})",
+                },
+                prev_hash=curr_prev_hash,
+            )
+            ch.insert_df("ev.ledger_events", events_to_df([event]))
+            curr_seq += 1
+            curr_prev_hash = event.hash
+            open_symbols.add(sym)
+            ind_counts[ind] = ind_counts.get(ind, 0) + 1
+            ind_heat_rs[ind] = ind_heat_rs.get(ind, 0.0) + trade_risk_rs
+            cur_heat_rs += trade_risk_rs
+            avail_cash -= notional * ENTRY_CASH_BUFFER
 
     # Step 3: Record ev.equity_daily snapshot for res.d
     try:
@@ -1015,7 +1724,7 @@ def step_paper_book(
             "equity": float(pf_now.equity),
             "cash": float(pf_now.cash),
             "deployed": float(pf_now.deployed),
-            "heat_pct": float(pf_now.heat_pct),
+            "heat_pct": float(pf_now.principal_heat_pct),
             "drawdown": float(pf_now.drawdown_pct),
             "watermark": float(pf_now.watermark),
         }], schema={
@@ -1160,34 +1869,53 @@ def execute_backtest(
     with GuardedClient() as ch:
         d = latest_session(ch)
         a = AsOf(datetime.now(UTC))
-        bars, members = load_panel_inputs(ch, d, a=a, lookback=max(420, sessions + 260))
-        
+        bars, members = load_panel_inputs(ch, d, a=a, lookback=max(420, sessions + 320))
+
         n500 = members.filter(pl.col("index_name") == "NIFTY500")["symbol"].to_list() if not members.is_empty() else []
         ref_bars = bars.filter(pl.col("symbol").is_in(n500)) if n500 else bars
         sorted_dates = sorted(ref_bars["d"].unique().to_list())
-        start_date = sorted_dates[-sessions] if len(sorted_dates) > sessions else None
+        start_date = sorted_dates[-sessions] if len(sorted_dates) > sessions else (sorted_dates[0] if sorted_dates else None)
 
         # For FROZEN_CONTROL v1: filter to Nifty 500 only.
-        # For DETERMINISTIC v2: keep all EQ bars (Zero-Survivorship PIT Top-350).
+        # For DETERMINISTIC v2: keep all EQ bars over the same session calendar (Zero-Survivorship PIT Top-350).
         if arm_obj is Arm.FROZEN_CONTROL and not regime_filter:
             if n500:
                 bars = ref_bars
         else:
-            bars = bars.filter(pl.col("series") == "EQ")
+            bars = bars.filter((pl.col("series") == "EQ") & pl.col("d").is_in(sorted_dates)) if sorted_dates else bars.filter(pl.col("series") == "EQ")
 
         # The regime series is loaded for every run: it gates trades only when
         # regime_filter is set, but it is also stamped on each curve point so
         # the chart can say what the market was doing on any day.
         regime_info = load_index_regime(ch, d, a)
         if regime_filter and entry_block is None:
-            # The page's comparison line is the LIVE rules: frozen control +
-            # the adopted entry block (v2 internal gating).
+            # The page's comparison line is the LIVE rules: MetaVoter + 4-Tier Risk.
             entry_block = LIVE_ENTRY_BLOCK
         index_regime = regime_info
-        
+
         # Determine effective strategy version and parameters
         if arm_obj is Arm.DETERMINISTIC or regime_filter:
-            # v2 mode with PIT liquidity, 36 trials, 40 warmup
+            # v2 MetaVoter + 4-Tier Risk with PIT liquidity, 5 logged variants, full warmup
+            try:
+                idx_bars = ch.query_pit(
+                    "md.index_1d", a,
+                    columns="d, index_name, open, high, low, close",
+                    where=f"index_name = '{BENCHMARK_INDEX}' AND d <= '{d}'",
+                    order_by="d",
+                )
+            except Exception as e:  # noqa: BLE001
+                log.warning("could not load index_bars for MetaVoter regime: %s", e)
+                idx_bars = None
+            try:
+                vix_bars = ch.query_pit(
+                    "md.index_1d", a,
+                    columns="d, index_name, close",
+                    where=f"index_name = 'India VIX' AND d <= '{d}'",
+                    order_by="d",
+                )
+            except Exception as e:  # noqa: BLE001
+                log.warning("could not load vix_bars for MetaVoter regime: %s", e)
+                vix_bars = None
             eff_block = entry_block if entry_block is not None else LIVE_ENTRY_BLOCK
             res = run_backtest(
                 bars,
@@ -1200,7 +1928,9 @@ def execute_backtest(
                 entry_block=eff_block,
                 strategy_version=LIVE_STRATEGY_VERSION,
                 use_pit_liquidity=True,
-                n_trials=36,
+                n_trials=5,
+                index_bars=idx_bars,
+                vix_bars=vix_bars,
             )
         else:
             # FROZEN_CONTROL v1 mode: preserve 100% original behavior

@@ -76,8 +76,13 @@ def cmd_daily(a: argparse.Namespace) -> int:
             from ta_datafeed.store import GuardedClient
             with GuardedClient() as ch:
                 n_bars = ch.query_admin("SELECT uniqExact(d) AS n FROM md.bars_1d")["n"][0]
+                max_bar_d = ch.query_admin("SELECT max(d) AS d FROM md.bars_1d")["d"][0]
             if n_bars < 75:
                 start = end - timedelta(days=max(a.days, 115))
+            elif max_bar_d is not None and max_bar_d > date(1970, 1, 2):
+                # Stretch start back to the day after the last stored session so
+                # multi-day outages (>7 days) never leave permanent gaps in md.bars_1d.
+                start = min(start, max_bar_d + timedelta(days=1))
         except Exception as e:  # noqa: BLE001
             logging.getLogger(__name__).debug("could not check md.bars_1d session count: %s", e)
     rc = 0
@@ -251,6 +256,26 @@ def cmd_backtest(a: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_intraday(a: argparse.Namespace) -> int:
+    """Poll free live / 15-minute prices (Yahoo -> Google fallback) for open positions."""
+    from ta_quant.intraday import sync_intraday_positions
+
+    res = sync_intraday_positions(force=not getattr(a, "market_hours", False), interval=a.interval)
+    if res.get("skipped"):
+        print(f"intraday skipped: {res.get('reason')}")
+        return 0
+    print(
+        f"intraday sync @ {res['synced_at']}: quotes={res['quotes_fetched']} "
+        f"updated={len(res['updated'])} trailed={len(res['trailed'])} closed={len(res['closed'])}"
+    )
+    for sym, q in (res.get("quotes") or {}).items():
+        print(
+            f"  {sym:<12} last={q['last']:>8.2f}  low={q['day_low']:>8.2f}  "
+            f"high={q['day_high']:>8.2f}  bars={q['bars']:>2}  ({q['source']})"
+        )
+    return 0
+
+
 def cmd_status(a: argparse.Namespace) -> int:
     from ta_datafeed.store import GuardedClient
     with GuardedClient() as ch:
@@ -321,6 +346,12 @@ def main(argv: list[str] | None = None) -> int:
 
     c = sub.add_parser("calendar", help="sessions observed in a month (YYYY-MM)")
     c.add_argument("month"); c.set_defaults(fn=cmd_calendar)
+
+    c = sub.add_parser("intraday", help="sync live / 15m prices and stops for open positions")
+    c.add_argument("--interval", default="15m", choices=["5m", "15m"], help="intraday candle interval")
+    c.add_argument("--market-hours", action="store_true",
+                   help="no-op outside NSE regular session (09:15-15:45 IST Mon-Fri)")
+    c.set_defaults(fn=cmd_intraday)
 
     c = sub.add_parser("status", help="what is in the database")
     c.set_defaults(fn=cmd_status)

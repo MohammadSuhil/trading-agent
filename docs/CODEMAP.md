@@ -165,6 +165,17 @@ Polite HTTP client.
   - `get_bytes(self, url: str, *, subdir: str='misc', reuse: bool=True, archive: bool=True, headers: dict[str, str] | None=None, allow_404: bool=False) -> bytes |...` -- Fetch `url`, archiving the body. Returns None on an allowed 404.
   - `close(self) -> None`
 
+### `packages/datafeed/src/ta_datafeed/intraday.py`
+
+Free live & 15-minute intraday NSE quotes for active positions.
+
+- `class IntradayBar` -- One intraday OHLCV candle timestamped in UTC.
+- `class IntradayQuote` -- Live intraday snapshot + intraday candle series for one NSE equity.
+- `fetch_yahoo_intraday(symbol: str, *, interval: str='15m', raw_root: Path | str='data/raw', timeout: float=10.0, client: httpx.Client | None=None) -> Intraday...` -- Fetch 15m intraday candles + live quote from Yahoo Finance (`query2` -> `query1`).
+- `fetch_google_intraday(symbol: str, *, raw_root: Path | str='data/raw', timeout: float=10.0, client: httpx.Client | None=None) -> IntradayQuote` -- Fallback live NSE quote fetcher using Google Finance.
+- `fetch_live_quotes(symbols: Sequence[str], *, interval: str='15m', raw_root: Path | str='data/raw', timeout: float=10.0) -> dict[str, IntradayQuote]` -- Fetch intraday quotes for `symbols`: Yahoo 15m primary, Google Finance fallback.
+- `bars_to_clickhouse_df(quotes: Sequence[IntradayQuote]) -> pl.DataFrame` -- Convert fetched intraday bars into `md.bars_1m` schema.
+
 ### `packages/datafeed/src/ta_datafeed/parse/constituents.py`
 
 Parser for niftyindices.com constituent CSVs.
@@ -277,10 +288,23 @@ P(target hit), P(stop hit), P(time-stop) -- the most dangerous numbers here.
 
 V2 Challenger Strategy (ADR-0007): Sortino Risk-Adjusted Momentum with Monthly Rank-Buffer.
 
+- `runner_stage_rules(entry: float, cur_stop: float, peak_price: float, w: ChallengerWeights) -> tuple[float, int]` -- Return `(effective_trail_pct, active_dma_window)` for a POSITIONAL runner.
+- `realistic_display_target(ref_price: float, stop: float, horizon: str, *, entry_hi: float=0.0, atr: float=0.0) -> float` -- Compute a realistic UI/plan milestone target while backend runners keep 5x ceiling.
+- `compute_multivariant_bonus(res_mom_63: float, er_63: float, sym_barrier_edge: float, up_dn_vol_20: float) -> float` -- Additive orthogonal meta-voter composite bonus over Sortino baseline rank.
 - `monthly_rebalance_dates(sessions: Sequence[date]) -> set[date]` -- Return the first observed session of each `(year, month)` across sorted sessions.
+- `tactical_session_dates(sessions: Sequence[date]) -> set[date]` -- Return the first observed session of each ISO half-week (Mon-Wed, Thu-Sun) -- the tactical cadence.
+- `is_tactical_session(d: date, prev_session: date | None) -> bool` -- True when `d` opens a new half-week bucket relative to the prior observed session.
+- `cadence_week_index(d: date) -> int` -- Whole weeks since a fixed Monday epoch -- a window-independent sub-cadence key.
+- `variant_of(sleeve: str, reasons: Sequence[str] | None=None) -> str` -- Recover the MetaVoter variant of a live position from what is persisted.
+- `v1_stop_pct(natr: float) -> float` -- V1 initial stop distance: 2.8 x NATR clamped to [6.2%, 12%].
+- `tactical_stop_pct(variant: str) -> float` -- Tactical initial stop: 6% for the swing variants (V3/V5), 7.5% for V2/V4.
+- `min_entry_notional(variant: str) -> float` -- Position floor for a new lot of `variant` -- V1 Rs 25k, every tactical variant Rs 20k.
+- `max_trade_risk_rupees(variant: str, equity: float) -> float` -- Per-trade principal-risk budget in rupees for a new `variant` lot.
+- `max_slot_notional(variant: str, equity: float) -> float` -- Upper bound on a new lot's notional before the risk budget is applied.
+- `variant_may_enter(variant: str, d: date, *, is_rebalance: bool, is_tactical: bool) -> bool` -- Calendar cadence gate for a new entry, identical in backtest and live.
 - `score_universe_v2(day_panel: pl.DataFrame, *, tradeable: set[str] | None=None, cfg: RiskConfig=DEFAULT, weights: ChallengerWeights | None=None, use_pit_liqui...` -- Cross-sectional Sortino-momentum ranking with hard liquidity/price gates.
 - `screen_session_v2(day_panel: pl.DataFrame, *, d: date, portfolio: Portfolio, is_rebalance_day: bool=True, tradeable: set[str] | None=None, use_pit_liquidity:...` -- Produce live recommendation cards matching `pipeline.run_nightly` schema.
-- `run_backtest_v2(bars: pl.DataFrame, members: pl.DataFrame, *, start_date: date | None=None, end_date: date | None=None, initial_equity: float=500000.0, arm: ...` -- Execute v2 Sortino-Momentum Monthly Rank-Buffer backtest via `PaperBroker`.
+- `run_backtest_v2(bars: pl.DataFrame, members: pl.DataFrame, *, start_date: date | None=None, end_date: date | None=None, initial_equity: float=500000.0, arm: ...` -- Execute v2 MetaVoter + 4-Tier Risk Engine backtest via `PaperBroker`.
 
 ### `packages/quant/src/ta_quant/factors/correlation.py`
 
@@ -297,17 +321,35 @@ Vectorised price/volume factors.
 
 - `add_price_factors(df: pl.DataFrame) -> pl.DataFrame` -- Add the standard factor set (~70 strictly-trailing factors).
 
+### `packages/quant/src/ta_quant/intraday.py`
+
+Intraday 15-minute position monitor for active open positions.
+
+- `is_nse_market_hours(now_utc: datetime | None=None) -> bool` -- True when `now_utc` falls within Mon-Fri 09:15..15:45 IST.
+- `step_intraday_book(ch: GuardedClient, quotes: dict[str, IntradayQuote], *, now_utc: datetime | None=None, run_id: str | None=None) -> dict[str, Any]` -- Advance open positions against live 15-minute quotes & candles.
+- `sync_intraday_positions(ch: GuardedClient | None=None, *, force: bool=False, interval: str='15m', raw_root: str='data/raw', now_utc: datetime | None=None) ->...` -- Fetch free live 15m data for active open positions and step the paper book.
+
 ### `packages/quant/src/ta_quant/nightly.py`
 
 Database I/O for the nightly run. The pipeline itself stays pure.
 
 - `as_of_for(d: date) -> AsOf` -- The decision instant for a REPLAY of session `d`: 18:30 IST, in UTC.
 - `latest_session(ch: GuardedClient) -> date` -- Most recent session present in the store.
+- `anchor_load_start(start: date) -> date` -- Floor the first loaded bar to the first day of its calendar quarter.
 - `load_panel_inputs(ch: GuardedClient, d: date, *, a: AsOf, lookback: int=LOOKBACK_SESSIONS) -> tuple[pl.DataFrame, pl.DataFrame]` -- Bars and dated index membership, both PIT-bounded at `a`.
-- `current_portfolio(ch: GuardedClient, *, equity: float=500000.0) -> Portfolio` -- Rebuild the open book. Empty on a fresh install, which is the honest
+- `load_entry_reasons(ch: GuardedClient, a: AsOf, keys: Iterable[tuple[str, date]]) -> dict[tuple[str, date], list[str]]` -- Reason codes of the BUY card that opened each `(symbol, opened)` lot.
+- `current_portfolio(ch: GuardedClient, *, equity: float=500000.0, as_of: AsOf | None=None) -> Portfolio` -- Rebuild the open book. Empty on a fresh install, which is the honest
+- `is_bear_shock(macro_regime: str | None, breadth_50: float | None) -> bool` -- True when runner trails tighten to `w.bear_shock_winner_trail_pct`.
+- `trail_stop_candidate(*, variant: str, entry: float, cur_stop: float, max_high: float, close: float, w: ChallengerWeights, bear_shock: bool=False) -> float | ...` -- The raised stop for one lot, or None -- the backtest's daily trail, verbatim.
+- `max_hold_sessions(variant: str, w: ChallengerWeights) -> int` -- The backtest's `Order.max_sessions` for a lot of `variant`.
+- `exec_target_multiple(variant: str, w: ChallengerWeights) -> float` -- Execution-target multiple of entry, per variant, as the backtest places it.
+- `effective_exec_target(*, variant: str, horizon: str, entry: float, stored_target: float, w: ChallengerWeights) -> float` -- The target a held lot is actually exited at, identically at EOD and intraday.
+- `heat_ratchet_stops(positions: Sequence[Position], equity: float) -> dict[str, float]` -- TIER-04 principal-heat ratchet: `{symbol: new_stop}` for lots it tightens.
+- `live_macro_state(ch: GuardedClient, a: AsOf, d: date, bars: pl.DataFrame) -> tuple[str | None, float | None]` -- `(macro_regime, breadth_50)` on session `d`, built the way the backtest builds it.
 - `benchmark_return(ch: GuardedClient, a: AsOf, start: date, end: date) -> float | None` -- Benchmark return over a backtest's dates, measured like the strategy's.
 - `load_index_regime(ch: GuardedClient, d: date, a: AsOf) -> pl.DataFrame` -- Regime series for the live arm, from index bars knowable at `a` (PIT).
-- `execute_nightly(d: date | None=None, *, equity: float=500000.0, replay: bool=False) -> RunResult` -- Run tonight's screen.
+- `pending_sessions(ch: GuardedClient, latest_d: date) -> list[date]` -- Return ingested market sessions after the last completed nightly run up to `latest_d`.
+- `execute_nightly(d: date | None=None, *, equity: float=500000.0, replay: bool=False) -> RunResult` -- Run tonight's screen (and backfill any prior missed/failed sessions first).
 - `resolve_past_recommendations(ch: GuardedClient, bars: pl.DataFrame, d: date, as_of: datetime) -> int` -- Evaluate past BUY and WATCH recommendations against historical paths to record outcomes.
 - `step_paper_book(ch: GuardedClient, res: RunResult, bars: pl.DataFrame, *, auto_buy: bool=True) -> None` -- Advance the paper trading book: mark MTM, resolve exits on daily bars,
 - `persist(ch: GuardedClient, res: RunResult) -> dict[str, int]` -- Write the run's outputs. Each table is independent, so one failure does
@@ -337,6 +379,9 @@ Index-based market regime: deterministic rules on the benchmark index (ADR-0004)
 - `class EntryBlock` -- One rule: no NEW long while `source`'s regime is in `regimes`.
   - `blocks(self, breadth: Regime, index: Regime | None) -> bool`
   - `describe(self) -> str`
+- `class MacroRegime(StrEnum)` -- 4-state causal macro market regime for ensemble meta-voting and adaptive trails.
+- `compute_hurst_rs(log_returns: Sequence[float]) -> float` -- Rescaled-range (R/S) Hurst exponent clamped to `[0.05, 0.95]` (`0.5` if `< 60` bars).
+- `classify_macro_regime_panel(index_bars: pl.DataFrame, vix_bars: pl.DataFrame | None=None, *, breadth_by_date: Mapping[date, float] | None=None, index_name: s...` -- Classify every session strictly causally into the 4-state `MacroRegime`.
 
 ### `packages/quant/src/ta_quant/stats.py`
 
@@ -347,10 +392,11 @@ Statistical validation, Deflated Sharpe Ratio, and bootstrap expectancy.
 - `probabilistic_sharpe_ratio(sr: float, sr_benchmark: float, n_obs: int, *, skew: float=0.0, kurt: float=3.0) -> float` -- Probabilistic Sharpe Ratio (Bailey & López de Prado 2012).
 - `expected_max_sharpe(n_trials: int, std_sr: float=1.0) -> float` -- Expected Maximum Sharpe Ratio under N independent trials (Bailey & López de Prado 2014).
 - `deflated_sharpe_ratio(sr: float, n_obs: int, n_trials: int, *, skew: float=0.0, kurt: float=3.0, std_sr: float=1.0) -> float` -- Deflated Sharpe Ratio (Bailey & López de Prado 2014).
+- `compute_empirical_trial_dsr(daily_returns: Sequence[float], trial_daily_sharpes: Sequence[float], *, min_daily_sr_std: float=0.0) -> tuple[float, float]` -- Compute DSR using the empirical cross-trial daily Sharpe dispersion.
 - `min_trl(sr: float, sr_benchmark: float=0.0, *, skew: float=0.0, kurt: float=3.0, alpha: float=0.05) -> float` -- Minimum Track Record Length in number of observations (Bailey & López de Prado 2012).
 - `bootstrap_expectancy_ci(r_multiples: Sequence[float], *, n_boot: int=1000, ci: float=0.9, seed: int=42) -> tuple[float, float, float]` -- Deterministic seeded bootstrap confidence interval for mean expectancy (R-multiples).
 - `class BacktestStats` -- Summary statistics for backtest and paper trading performance.
-- `compute_backtest_stats(equity_curve: Sequence[Mapping[str, Any]], outcomes: Sequence[Mapping[str, Any]], *, n_trials: int=1, initial_equity: float=500000.0) ...` -- Compute comprehensive backtest performance and deflated risk statistics.
+- `compute_backtest_stats(equity_curve: Sequence[Mapping[str, Any]], outcomes: Sequence[Mapping[str, Any]], *, n_trials: int=1, initial_equity: float=500000.0, ...` -- Compute comprehensive backtest performance and deflated risk statistics.
 - `class ForwardSimulation`
 - `block_bootstrap_forward(daily_returns: Sequence[float], *, n_trades: int, horizon: int=252, n_paths: int=2000, hold_sessions: int=10, seed: int=20261111, n_b...` -- Stationary block bootstrap (Politis & Romano 1994) of one-year outcomes.
 
@@ -396,6 +442,7 @@ Domain primitives for order placement, bar observation, fills, and open position
 PaperBroker and deterministic fill simulation.
 
 - `apply_costs(buy_turnover: float, sell_turnover: float, product: ProductType=ProductType.DELIVERY, *, cfg: CostConfig=DEFAULT_COSTS) -> CostBreakdown` -- Transaction cost computation via ta_core.costs.compute_costs.
+- `stop_exit_price(stop: float, bar_open: float) -> tuple[float, bool]` -- Price a stop-out on a bar that touched `stop`: `(fill_price, gapped)`.
 - `simulate_fill(item: Order | OpenLot, bar: BarData, *, product: ProductType=ProductType.DELIVERY, cfg: CostConfig=DEFAULT_COSTS) -> FillResult` -- Simulate order entry or lot exit against a daily bar.
 - `class PaperBroker` -- Session-advancing paper trading broker backed by a hash-chained event ledger.
   - `record_manifest(self, manifest: RunManifest) -> LedgerEvent` -- Record the genesis or execution manifest into the event chain.
@@ -453,10 +500,14 @@ Capital-protection rules. Pure functions, no I/O, so every one is testable.
 - `class Position`
   - `notional(self) -> float`
   - `risk_rupees(self) -> float` -- Rupees still at risk to the CURRENT resting stop, floored at zero.
+  - `principal_risk_rupees(self) -> float` -- Principal capital at risk to the resting stop; zero once trailed above entry.
 - `class Portfolio`
   - `deployed(self) -> float`
   - `heat(self) -> float`
   - `heat_pct(self) -> float`
+  - `principal_heat(self) -> float`
+  - `principal_heat_pct(self) -> float`
+  - `industry_heat(self, industry: str) -> float`
   - `drawdown_pct(self) -> float`
   - `industry_notional(self, industry: str) -> float`
   - `industry_names(self, industry: str) -> int`
@@ -468,6 +519,10 @@ Capital-protection rules. Pure functions, no I/O, so every one is testable.
   - `headroom_pct(self) -> float | None`
 - `evaluate_entry(pf: Portfolio, c: Candidate, *, regime: Regime=Regime.UNKNOWN, cfg: RiskConfig=DEFAULT, halted: bool=False) -> Decision` -- Decide whether `c` may be opened, and at what size.
 - `rule_states(pf: Portfolio, *, regime: Regime=Regime.UNKNOWN, cfg: RiskConfig=DEFAULT) -> list[RuleStatus]` -- Current status of every book-level rule, for the dashboard.
+- `class TieredRiskConfig` -- 4-Tier Hierarchical Risk Engine configuration proven in out-of-sample simulation.
+- `tiered_regime_caps(regime: Regime, *, breadth_above_sma50: float=0.5, cfg: TieredRiskConfig=TIERED_DEFAULT) -> dict[str, float]` -- Regime-conditional dynamic slot and heat envelope for the 4-Tier Risk Engine.
+- `evaluate_tiered_entry(pf: Portfolio, c: Candidate, *, regime: Regime=Regime.TREND_UP, breadth_above_sma50: float=0.5, candidate_beta: float=1.0, portfolio_be...` -- Evaluate candidate under the 4-Tier Hierarchical Risk Engine (`<= 7.0%` portfolio heat).
+- `clamp_portfolio_principal_heat(pf: Portfolio, *, max_heat_pct: float=0.069) -> tuple[Position, ...]` -- Proportionally tighten resting stops when principal heat drifts above `max_heat_pct`.
 
 ## packages/llm
 
@@ -492,6 +547,7 @@ FastAPI read model for the dashboard.
 - `GET /api/recommendations recommendations() -> dict`
 - `GET /api/rejections rejections() -> dict`
 - `GET /api/portfolio portfolio() -> dict`
+- `POST /api/portfolio/sync-live sync_live_portfolio() -> dict` -- Fetch free live / 15m intraday prices (Yahoo -> Google fallback) for open positions.
 - `POST /api/paper/buy paper_buy(body: dict) -> dict` -- Execute a manual paper BUY order.
 - `POST /api/paper/close paper_close(body: dict) -> dict` -- Execute a manual paper exit / close order.
 - `GET /api/backtest backtest(sessions: int | None=None) -> dict` -- The stored backtest for one window -- the last run of THAT window.
@@ -523,5 +579,6 @@ Run the API on BOTH loopback addresses: 127.0.0.1 and ::1.
 - `cmd_screen(a: argparse.Namespace) -> int` -- Run tonight's screen and print the cards.
 - `cmd_calendar(a: argparse.Namespace) -> int` -- Sessions actually OBSERVED in the store for a month.
 - `cmd_backtest(a: argparse.Namespace) -> int` -- Run historical backtest simulation over recent sessions.
+- `cmd_intraday(a: argparse.Namespace) -> int` -- Poll free live / 15-minute prices (Yahoo -> Google fallback) for open positions.
 - `cmd_status(a: argparse.Namespace) -> int`
 - `main(argv: list[str] | None=None) -> int`
