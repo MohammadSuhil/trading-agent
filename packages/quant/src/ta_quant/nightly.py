@@ -490,26 +490,28 @@ def exec_target_multiple(
     atr: float = 0.0,
     price: float = 0.0,
 ) -> float:
-    """Execution-target multiple of entry, per variant, ATR-capped when `atr` & `price` are known.
+    """Execution-target multiple of entry, per variant.
 
-    When `atr > 0` and `price > 0`, caps runner targets at `min(2.2, 1 + 4 * ATR / price)`
-    (using `w.target_atr_cap_mult`) so targets are reachable and R-multiples are measurable.
+    Tactical (`V3`/`V5`) targets are ATR-capped (`min(1.35, 1 + 4*ATR/price)`) so swing
+    mean-reversion exits are reachable. Positional runners (`V1`/`V2`/`V4`) keep their
+    runner ceiling (`2.2x` for V2/V4, `w.target_multiple` for V1) and take profits via
+    `+2R` 50% partial exit + ATR trailing stop rather than full-exit/re-buy churn.
 
     >>> from ta_quant.weights import load_challenger_weights
     >>> w = load_challenger_weights()
     >>> exec_target_multiple("V3", w), exec_target_multiple("V4", w), exec_target_multiple("V1", w) == w.target_multiple
     (1.35, 2.2, True)
-    >>> exec_target_multiple("V1", w, atr=5.0, price=100.0)
-    1.2
+    >>> exec_target_multiple("V1", w, atr=5.0, price=100.0) == w.target_multiple
+    True
     >>> exec_target_multiple("V4", w, atr=40.0, price=100.0)
     2.2
+    >>> exec_target_multiple("V3", w, atr=3.0, price=100.0)
+    1.12
     """
-    if atr > 0 and price > 0:
-        atr_cap = 1.0 + w.target_atr_cap_mult * (atr / price)
-        if variant in TACTICAL_VARIANTS:
-            return round(min(TACTICAL_TARGET_MULT, max(1.06, atr_cap)), 4)
-        return round(min(V24_TARGET_MULT, max(1.10, atr_cap)), 4)
     if variant in TACTICAL_VARIANTS:
+        if atr > 0 and price > 0:
+            atr_cap = 1.0 + w.target_atr_cap_mult * (atr / price)
+            return round(min(TACTICAL_TARGET_MULT, max(1.06, atr_cap)), 4)
         return TACTICAL_TARGET_MULT
     if variant in ("V2", "V4"):
         return V24_TARGET_MULT
@@ -1547,6 +1549,7 @@ def step_paper_book(
             ch.insert_df("ev.positions", pos_close_df)
 
             risk_unit = (pos_entry - pos_stop) if (pos_entry - pos_stop) > 0 else 1.0
+            risk_unit = risk_r if risk_r > 0 else 1.0
             r_multiple = round((exit_price - pos_entry) / risk_unit, 4)
             holding_days = (exit_d - opened_d).days
 
@@ -1712,6 +1715,12 @@ def step_paper_book(
                 pos_entry = float(pos["entry"])
                 exit_price = float(pos["last"])
                 pos_stop = float(pos["stop"])
+                init_stop_s15 = initial_stops.get(symbol, pos_stop)
+                risk_unit_s15 = (
+                    (pos_entry - init_stop_s15)
+                    if pos_entry > init_stop_s15
+                    else (pos_entry * w_mv.initial_stop_pct)
+                )
                 afford_note = str(rec.get("afford_note") or "")
                 if "TIME_STOP" in afford_note:
                     barrier_hit = "VERTICAL"
@@ -1759,6 +1768,7 @@ def step_paper_book(
                 ch.insert_df("ev.positions", pos_close_df)
 
                 risk_unit = (pos_entry - pos_stop) if (pos_entry - pos_stop) > 0 else 1.0
+                risk_unit = risk_unit_s15 if risk_unit_s15 > 0 else 1.0
                 r_multiple = round((exit_price - pos_entry) / risk_unit, 4)
                 opened_d = pos["opened"] if isinstance(pos["opened"], date) else datetime.strptime(str(pos["opened"]), "%Y-%m-%d").date()
                 holding_days = (res.d - opened_d).days
@@ -1921,10 +1931,28 @@ def step_paper_book(
         open_symbols = {p.symbol for p in pf_pre_buy.positions}
         ind_counts: dict[str, int] = {}
         ind_heat_rs: dict[str, float] = {}
+        horizon_slots: dict[str, int] = {"POSITIONAL": 0, "SWING": 0}
+        horizon_notional: dict[str, float] = {"POSITIONAL": 0.0, "SWING": 0.0}
+        horizon_heat_rs: dict[str, float] = {"POSITIONAL": 0.0, "SWING": 0.0}
         for p in pf_pre_buy.positions:
             ind_counts[p.industry] = ind_counts.get(p.industry, 0) + 1
             ind_heat_rs[p.industry] = ind_heat_rs.get(p.industry, 0.0) + p.principal_risk_rupees
+            h_key = "SWING" if p.horizon == "SWING" else "POSITIONAL"
+            horizon_slots[h_key] += 1
+            horizon_notional[h_key] += p.notional
+            horizon_heat_rs[h_key] += p.principal_risk_rupees
         cur_heat_rs = pf_pre_buy.principal_heat
+
+        from ta_ledger.adaptive_risk import dynamic_sleeve_budgets
+        from ta_quant.regime import regime_on
+
+        idx_reg_now = regime_on(
+            load_index_regime(ch, res.d, a_run), res.d
+        )[0] if pf_pre_buy.equity > 0 else None
+        sleeve_budgets = dynamic_sleeve_budgets(
+            regime=idx_reg_now or res.regime,
+            index_vol_annual=0.14,
+        )
 
         for rec in res.recommendations.iter_rows(named=True):
             if rec["action"] != "BUY" or int(rec.get("qty") or 0) <= 0:
@@ -1965,6 +1993,20 @@ def step_paper_book(
                          sym, notional, rec_notional)
                 continue
             trade_risk_rs = max(0.0, (entry_price - stop) * qty)
+            h_key = "SWING" if rec_horizon == "SWING" else "POSITIONAL"
+            h_budget = sleeve_budgets[h_key]
+            if (
+                horizon_slots[h_key] >= int(h_budget["slot_cap"])
+                or horizon_notional[h_key] + notional > pf_pre_buy.equity * h_budget["equity_cap_pct"] + 1.0
+                or horizon_heat_rs[h_key] + trade_risk_rs > pf_pre_buy.equity * h_budget["heat_cap_pct"] + 1.0
+            ):
+                log.info(
+                    "skip BUY %s: %s sleeve cap reached (slots=%d/%d, eq=%.1f%%/%.1f%%)",
+                    sym, h_key, horizon_slots[h_key], int(h_budget["slot_cap"]),
+                    (horizon_notional[h_key] / max(pf_pre_buy.equity, 1.0)) * 100,
+                    h_budget["equity_cap_pct"] * 100,
+                )
+                continue
             if (
                 notional * ENTRY_CASH_BUFFER > avail_cash
                 or ind_heat_rs.get(ind, 0.0) + trade_risk_rs > max_ind_heat_rs + 1.0
@@ -2030,6 +2072,9 @@ def step_paper_book(
             open_symbols.add(sym)
             ind_counts[ind] = ind_counts.get(ind, 0) + 1
             ind_heat_rs[ind] = ind_heat_rs.get(ind, 0.0) + trade_risk_rs
+            horizon_slots[h_key] += 1
+            horizon_notional[h_key] += notional
+            horizon_heat_rs[h_key] += trade_risk_rs
             cur_heat_rs += trade_risk_rs
             avail_cash -= notional * ENTRY_CASH_BUFFER
 

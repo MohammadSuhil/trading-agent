@@ -844,6 +844,19 @@ def screen_session_v2(
     max_pair_corr = MAX_PAIR_RESIDUAL_CORR if strict_prod else w.max_pair_corr
     v3_week = cadence_week_index(d) % V3_CADENCE_WEEKS == 0
 
+    from ta_ledger.adaptive_risk import dynamic_sleeve_budgets
+
+    horizon_slots: dict[str, int] = {"POSITIONAL": 0, "SWING": 0}
+    horizon_notional: dict[str, float] = {"POSITIONAL": 0.0, "SWING": 0.0}
+    horizon_risk_rs: dict[str, float] = {"POSITIONAL": 0.0, "SWING": 0.0}
+    for hp in hold_positions:
+        hk = "SWING" if hp.horizon == Horizon.SWING.value else "POSITIONAL"
+        c_px = hold_meta[hp.symbol][0]
+        horizon_slots[hk] += 1
+        horizon_notional[hk] += hp.qty * c_px
+        horizon_risk_rs[hk] += hp.principal_risk_rupees
+    sleeve_budgets = dynamic_sleeve_budgets(regime=Regime.CHOP, index_vol_annual=0.14)
+
     corr_wset: set[date] | None = None
     if corr_index is not None:
         wdates = corr_index.window_dates_for(d)
@@ -989,10 +1002,21 @@ def screen_session_v2(
         stop = round(close * (1.0 - stop_pct), 2)
         target = realistic_display_target(close, stop, cand_horizon, entry_hi=entry_hi, atr=atr)
 
+        h_key = "SWING" if cand_horizon == Horizon.SWING.value else "POSITIONAL"
+        h_budget = sleeve_budgets[h_key]
+        rem_sleeve_eq_rs = max(0.0, portfolio.equity * h_budget["equity_cap_pct"] - horizon_notional[h_key])
+        rem_sleeve_heat_rs = max(0.0, portfolio.equity * h_budget["heat_cap_pct"] - horizon_risk_rs[h_key])
+        sleeve_ok = (
+            (horizon_slots[h_key] < int(h_budget["slot_cap"]))
+            and (rem_sleeve_eq_rs >= floor_rs)
+            and (rem_sleeve_heat_rs >= portfolio.equity * MIN_PORTFOLIO_HEAT_HEADROOM_PCT)
+        ) if strict_prod else True
+
         can_buy = (
             rebal_ok
             and not entries_blocked
             and buys_placed < slots_free
+            and sleeve_ok
             and ind_ok
             and corr_ok
             and heat_ok
@@ -1006,6 +1030,18 @@ def screen_session_v2(
             max_trade_risk_rs = max_trade_risk_rupees(variant_code, portfolio.equity)
             risk_cap_alloc = min(max_trade_risk_rs, rem_heat_rs, rem_sec_rs) / stop_pct if strict_prod else slot_cap
             alloc = min(slot_cap, risk_cap_alloc, avail_cash / ENTRY_CASH_BUFFER, adtv_20 * cfg.max_pct_of_adtv)
+            risk_cap_alloc = (
+                min(max_trade_risk_rs, rem_heat_rs, rem_sec_rs, rem_sleeve_heat_rs) / stop_pct
+                if strict_prod
+                else slot_cap
+            )
+            alloc = min(
+                slot_cap,
+                risk_cap_alloc,
+                rem_sleeve_eq_rs if strict_prod else slot_cap,
+                avail_cash / ENTRY_CASH_BUFFER,
+                adtv_20 * cfg.max_pct_of_adtv,
+            )
             cand_qty = int(alloc // close)
             cand_notional = round(cand_qty * close, 2)
             if cand_notional >= floor_rs:
@@ -1018,6 +1054,9 @@ def screen_session_v2(
                 trade_risk_rs = round(cand_notional * stop_pct, 2)
                 ind_notional[ind] = ind_notional.get(ind, 0.0) + cand_notional
                 ind_risk_rs[ind] = ind_risk_rs.get(ind, 0.0) + trade_risk_rs
+                horizon_slots[h_key] += 1
+                horizon_notional[h_key] += cand_notional
+                horizon_risk_rs[h_key] += trade_risk_rs
                 cur_open_risk_rs += trade_risk_rs
                 avail_cash -= cand_notional * ENTRY_CASH_BUFFER
                 afford_note = (

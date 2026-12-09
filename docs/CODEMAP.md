@@ -432,7 +432,7 @@ Database I/O for the nightly run. The pipeline itself stays pure.
 - `is_bear_shock(macro_regime: str | None, breadth_50: float | None) -> bool` -- True when runner trails tighten to `w.bear_shock_winner_trail_pct`.
 - `trail_stop_candidate(*, variant: str, entry: float, cur_stop: float, max_high: float, close: float, w: ChallengerWeights, bear_shock: bool=False, atr: float=...` -- The raised stop for one lot, or None -- the backtest's daily trail, verbatim.
 - `max_hold_sessions(variant: str, w: ChallengerWeights) -> int` -- The backtest's `Order.max_sessions` for a lot of `variant`.
-- `exec_target_multiple(variant: str, w: ChallengerWeights, *, atr: float=0.0, price: float=0.0) -> float` -- Execution-target multiple of entry, per variant, ATR-capped when `atr` & `price` are known.
+- `exec_target_multiple(variant: str, w: ChallengerWeights, *, atr: float=0.0, price: float=0.0) -> float` -- Execution-target multiple of entry, per variant.
 - `effective_exec_target(*, variant: str, horizon: str, entry: float, stored_target: float, w: ChallengerWeights) -> float` -- The target a held lot is actually exited at, identically at EOD and intraday.
 - `heat_ratchet_stops(positions: Sequence[Position], equity: float) -> dict[str, float]` -- TIER-04 principal-heat ratchet: `{symbol: new_stop}` for lots it tightens.
 - `live_macro_state(ch: GuardedClient, a: AsOf, d: date, bars: pl.DataFrame) -> tuple[str | None, float | None]` -- `(macro_regime, breadth_50)` on session `d`, built the way the backtest builds it.

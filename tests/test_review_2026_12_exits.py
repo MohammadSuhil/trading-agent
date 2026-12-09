@@ -55,8 +55,9 @@ def test_breakeven_lock_and_atr_trail_prevent_winner_roundtrip() -> None:
 
 
 def test_atr_capped_exec_target_multiple() -> None:
-    assert exec_target_multiple("V1", W, atr=5.0, price=100.0) == 1.2
+    assert exec_target_multiple("V1", W, atr=5.0, price=100.0) == W.target_multiple
     assert exec_target_multiple("V4", W, atr=40.0, price=100.0) == 2.2
+    assert exec_target_multiple("V2", W, atr=5.0, price=100.0) == 2.2
     assert exec_target_multiple("V3", W, atr=15.0, price=100.0) == 1.35
     assert exec_target_multiple("V3", W, atr=3.0, price=100.0) == 1.12
 
@@ -165,3 +166,55 @@ def test_interior_gap_detection_and_completion_check() -> None:
     assert status["ev.recommendations"] is True
     assert status["md.regime_daily"] is False
     assert status["ev.equity_daily"] is True
+
+
+def test_r_multiple_uses_initial_stop_even_after_trail_above_entry() -> None:
+    from ta_quant.nightly import step_paper_book
+    from ta_quant.pipeline import RunResult
+    from ta_core.enums import Regime
+
+    d0 = date(2026, 11, 16)
+    d1 = date(2026, 12, 3)
+
+    class _CH:
+        def __init__(self) -> None:
+            self.inserted: dict[str, list[pl.DataFrame]] = {}
+
+        def query_df(self, sql: str) -> pl.DataFrame:
+            if "FROM ev.ledger_events" in sql:
+                return pl.DataFrame([{
+                    "seq": 1, "ts": datetime(2026, 11, 16, tzinfo=UTC), "run_id": "r0",
+                    "kind": "ENTRY_FILL",
+                    "payload": '{"d":"2026-11-16","symbol":"DIVISLAB","stop":10216.12}',
+                    "prev_hash": "0" * 64, "hash": "a" * 64,
+                }])
+            if "FROM ev.positions" in sql:
+                return pl.DataFrame([{
+                    "as_of": datetime(2026, 12, 2, tzinfo=UTC), "symbol": "DIVISLAB",
+                    "industry": "Pharma", "qty": 4, "entry": 11080.0, "last": 12450.0,
+                    "stop": 11675.71, "target": 12549.21, "opened": d0,
+                    "horizon": "POSITIONAL", "sleeve": "MOMENTUM_BREAKOUT",
+                    "status": "OPEN", "pnl": 5480.0,
+                }])
+            return pl.DataFrame()
+
+        def query_pit(self, table: str, _as_of, **_kwargs) -> pl.DataFrame:
+            return pl.DataFrame()
+
+        def insert_df(self, table: str, df: pl.DataFrame) -> None:
+            self.inserted.setdefault(table, []).append(df)
+
+    ch = _CH()
+    res = RunResult(
+        run_id="r1", as_of=datetime(2026, 12, 3, 13, 0, tzinfo=UTC), d=d1,
+        recommendations=pl.DataFrame(), rejections=pl.DataFrame(),
+        sector=pl.DataFrame(), breadth=pl.DataFrame(), trend=pl.DataFrame(),
+        n_universe=1, regime=Regime.CHOP,
+    )
+    bars = pl.DataFrame([{
+        "d": d1, "symbol": "DIVISLAB", "open": 12464.0, "high": 12681.0,
+        "low": 12382.0, "close": 12681.0,
+    }])
+    step_paper_book(ch, res, bars, auto_buy=False)  # type: ignore[arg-type]
+    out = ch.inserted["ev.outcomes"][0].to_dicts()[0]
+    assert 1.6 < out["r_multiple"] < 1.8
