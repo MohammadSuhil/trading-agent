@@ -307,6 +307,7 @@ P(target hit), P(stop hit), P(time-stop) -- the most dangerous numbers here.
 V2 Challenger Strategy (ADR-0007): Sortino Risk-Adjusted Momentum with Monthly Rank-Buffer.
 
 - `runner_stage_rules(entry: float, cur_stop: float, peak_price: float, w: ChallengerWeights) -> tuple[float, int]` -- Return `(effective_trail_pct, active_dma_window)` for a POSITIONAL runner.
+- `runner_ratchet_stop(*, variant: str='V1', entry: float, cur_stop: float, max_high: float, close: float, w: ChallengerWeights, atr: float=0.0, sma20_above: bo...` -- Variant-matched continuous profit-spline trail with progressive zero-loss floor.
 - `realistic_display_target(ref_price: float, stop: float, horizon: str, *, entry_hi: float=0.0, atr: float=0.0) -> float` -- Compute a realistic UI/plan milestone target while backend runners keep 5x ceiling.
 - `compute_multivariant_bonus(res_mom_63: float, er_63: float, sym_barrier_edge: float, up_dn_vol_20: float) -> float` -- Additive orthogonal meta-voter composite bonus over Sortino baseline rank.
 - `monthly_rebalance_dates(sessions: Sequence[date]) -> set[date]` -- Return the first observed session of each `(year, month)` across sorted sessions.
@@ -430,7 +431,7 @@ Database I/O for the nightly run. The pipeline itself stays pure.
 - `load_entry_reasons(ch: GuardedClient, a: AsOf, keys: Iterable[tuple[str, date]]) -> dict[tuple[str, date], list[str]]` -- Reason codes of the BUY card that opened each `(symbol, opened)` lot.
 - `current_portfolio(ch: GuardedClient, *, equity: float=500000.0, as_of: AsOf | None=None) -> Portfolio` -- Rebuild the open book. Empty on a fresh install, which is the honest
 - `is_bear_shock(macro_regime: str | None, breadth_50: float | None) -> bool` -- True when runner trails tighten to `w.bear_shock_winner_trail_pct`.
-- `trail_stop_candidate(*, variant: str, entry: float, cur_stop: float, max_high: float, close: float, w: ChallengerWeights, bear_shock: bool=False, atr: float=...` -- The raised stop for one lot, or None -- the backtest's daily trail, verbatim.
+- `trail_stop_candidate(*, variant: str, entry: float, cur_stop: float, max_high: float, close: float, w: ChallengerWeights, bear_shock: bool=False, atr: float=...` -- The raised stop for one lot, or None -- shared by backtest, EOD, and 15m intraday.
 - `max_hold_sessions(variant: str, w: ChallengerWeights) -> int` -- The backtest's `Order.max_sessions` for a lot of `variant`.
 - `exec_target_multiple(variant: str, w: ChallengerWeights, *, atr: float=0.0, price: float=0.0) -> float` -- Execution-target multiple of entry, per variant.
 - `effective_exec_target(*, variant: str, horizon: str, entry: float, stored_target: float, w: ChallengerWeights) -> float` -- The target a held lot is actually exited at, identically at EOD and intraday.

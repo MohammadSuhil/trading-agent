@@ -27,7 +27,7 @@ from __future__ import annotations
 
 import logging
 import uuid
-from datetime import UTC, date, datetime, time
+from datetime import UTC, date, datetime, time, timedelta
 from typing import Any
 from zoneinfo import ZoneInfo
 
@@ -47,8 +47,12 @@ from ta_ledger.events import GENESIS_HASH, EventKind, LedgerEvent, events_to_df
 
 from .challenger import TACTICAL_VARIANTS, variant_of
 from .nightly import (
+    _initial_stops_and_partials,
+    _symbol_atr14,
     current_portfolio,
     effective_exec_target,
+    is_bear_shock,
+    live_macro_state,
     load_entry_reasons,
     trail_stop_candidate,
 )
@@ -90,17 +94,23 @@ def _as_date(v: Any) -> date:
     return datetime.strptime(str(v)[:10], "%Y-%m-%d").date()
 
 
-def _post_entry_bars(pos: dict[str, Any], quote: IntradayQuote) -> list[IntradayBar]:
+def _post_entry_bars(
+    pos: dict[str, Any],
+    quote: IntradayQuote,
+    *,
+    entry_as_of: datetime | None = None,
+) -> list[IntradayBar]:
     """Return intraday bars strictly AFTER the position was entered.
 
     An EOD run on session `d` buys at `d`'s close (~18:30 IST) with `opened = d`.
     Yahoo's `range=1d` after hours still returns `d`'s 09:15..15:30 candles, which
     occurred BEFORE that EOD entry existed. Filtering by both `session > opened`
-    (when entered after market close) and `bar.ts > opened_as_of` prevents a newly
-    opened EOD position from retroactively stopping out on morning candles.
+    (when entered after market close) and `bar.ts > entry_ts` prevents a newly
+    opened EOD position from retroactively stopping out on morning candles, while
+    keeping morning highs in `peak` across subsequent 15-minute syncs.
     """
     opened_d = _as_date(pos["opened"])
-    pos_ts = _as_utc(pos.get("as_of"))
+    pos_ts = entry_as_of if entry_as_of is not None else _as_utc(pos.get("as_of"))
     eligible: list[IntradayBar] = []
     for b in quote.bars:
         bar_ist = b.ts.astimezone(IST)
@@ -146,22 +156,27 @@ def step_intraday_book(
             curr_seq = 1
             curr_prev_hash = GENESIS_HASH
     except Exception:  # noqa: BLE001
+        events_df = pl.DataFrame()
         curr_seq = 1
         curr_prev_hash = GENESIS_HASH
 
+    entry_ts_map: dict[tuple[str, date], datetime | None] = {}
     try:
         pos_df = ch.query_df(
             "SELECT as_of, symbol, industry, qty, entry, last, stop, target, "
             "opened, horizon, sleeve, status, pnl FROM ev.positions"
         )
-        open_pos = (
-            pos_df.sort("as_of")
-            .unique(subset=["symbol", "opened"], keep="last")
-            .filter(pl.col("status") == "OPEN")
-            .to_dicts()
-            if not pos_df.is_empty()
-            else []
-        )
+        if not pos_df.is_empty():
+            sorted_pos = pos_df.sort("as_of")
+            for row in sorted_pos.unique(subset=["symbol", "opened"], keep="first").to_dicts():
+                entry_ts_map[(str(row["symbol"]), _as_date(row["opened"]))] = _as_utc(row.get("as_of"))
+            open_pos = (
+                sorted_pos.unique(subset=["symbol", "opened"], keep="last")
+                .filter(pl.col("status") == "OPEN")
+                .to_dicts()
+            )
+        else:
+            open_pos = []
     except Exception as e:  # noqa: BLE001
         log.warning("intraday monitor could not read ev.positions: %s", e)
         open_pos = []
@@ -172,6 +187,33 @@ def step_intraday_book(
     entry_reasons = load_entry_reasons(
         ch, AsOf(as_of), ((p["symbol"], p["opened"]) for p in open_pos if p["symbol"] in quotes)
     )
+    opened_by_sym = {str(p["symbol"]): _as_date(p["opened"]) for p in open_pos}
+    initial_stops, _ = _initial_stops_and_partials(events_df, opened_by_sym)
+
+    eod_bars = pl.DataFrame()
+    bear_shock = False
+    if open_pos and quotes and hasattr(ch, "query_pit"):
+        try:
+            quote_max_d = max(q.session_date for q in quotes.values())
+            min_open_d = min(opened_by_sym.values())
+            min_load_d = min(min_open_d, quote_max_d - timedelta(days=90))
+            raw_eod = ch.query_pit(
+                "md.bars_1d",
+                AsOf(as_of),
+                columns="d, symbol, series, open, high, low, close, turnover",
+                where=f"d >= '{min_load_d}'",
+                order_by="symbol, d",
+            )
+            if not raw_eod.is_empty():
+                if raw_eod.schema.get("d") == pl.Utf8:
+                    raw_eod = raw_eod.with_columns(pl.col("d").str.to_date())
+                eod_bars = raw_eod.unique(subset=["symbol", "d"], keep="last").sort(["symbol", "d"])
+                latest_eod_d = _as_date(eod_bars["d"].max())
+                macro_reg, breadth_50 = live_macro_state(ch, AsOf(as_of), latest_eod_d, eod_bars)
+                bear_shock = is_bear_shock(macro_reg, breadth_50)
+        except Exception as e:  # noqa: BLE001
+            log.debug("intraday monitor could not load EOD context: %s", e)
+            eod_bars = pl.DataFrame()
 
     for pos in open_pos:
         symbol = str(pos["symbol"])
@@ -182,6 +224,7 @@ def step_intraday_book(
         pos_qty = int(pos["qty"])
         pos_entry = float(pos["entry"])
         orig_stop = float(pos["stop"])
+        init_stop = initial_stops.get(symbol, orig_stop)
         effective_stop = orig_stop
         pos_target = float(pos.get("target") or 0.0)
         pos_horizon = str(pos.get("horizon") or "SWING")
@@ -190,22 +233,62 @@ def step_intraday_book(
         opened_d = _as_date(pos["opened"])
         variant = variant_of(pos_sleeve, entry_reasons.get((symbol, opened_d)))
 
-        # Same execution target the EOD book exits at (V1 runners ride to the 5x
-        # ceiling; V2/V4 and V3/V5 keep their stored 2.2x / 1.35x order targets).
-        # Lifting every POSITIONAL lot to 5x here used to let a V2/V4 lot run past
-        # the target the backtest -- and the EOD book -- would have taken.
         exec_target = effective_exec_target(
             variant=variant, horizon=pos_horizon, entry=pos_entry,
             stored_target=pos_target, w=w_mv,
         )
 
-        bars_after = _post_entry_bars(pos, quote)
+        entry_ts = entry_ts_map.get((symbol, opened_d))
+        last_mtm_ts = _as_utc(pos.get("as_of"))
+        all_post_entry_bars = _post_entry_bars(pos, quote, entry_as_of=entry_ts)
+        if last_mtm_ts is not None and entry_ts is not None and last_mtm_ts > entry_ts:
+            prior_bars = [b for b in all_post_entry_bars if b.ts <= last_mtm_ts]
+            bars_after = [b for b in all_post_entry_bars if b.ts > last_mtm_ts]
+        else:
+            prior_bars = []
+            bars_after = all_post_entry_bars
+
+        eod_high = 0.0
+        sym_atr = 0.0
+        prior_eod_closes: list[float] = []
+        if not eod_bars.is_empty():
+            sym_eod = eod_bars.filter(pl.col("symbol") == symbol)
+            if not sym_eod.is_empty():
+                held_eod = sym_eod.filter((pl.col("d") > opened_d) & (pl.col("d") <= quote.session_date))
+                if not held_eod.is_empty():
+                    hi_val = held_eod["high"].max()
+                    if hi_val is not None:
+                        eod_high = float(hi_val)
+                sym_atr = _symbol_atr14(sym_eod, symbol, quote.session_date)
+                prior_eod_closes = [
+                    float(x) for x in sym_eod.filter(pl.col("d") < quote.session_date).tail(19)["close"].to_list()
+                ]
+
         exited = False
         exit_price = 0.0
         exit_d = quote.session_date
         barrier_hit = ""
         exit_note = ""
-        peak = 0.0
+        peak = max(
+            pos_entry,
+            float(pos.get("last") or 0.0),
+            eod_high,
+            *(b.high for b in prior_bars),
+        )
+
+        if not bars_after and peak > pos_entry:
+            sma20_ok = (
+                True
+                if len(prior_eod_closes) < 19
+                else (quote.last_price > (sum(prior_eod_closes) + quote.last_price) / (len(prior_eod_closes) + 1))
+            )
+            cand_stop = trail_stop_candidate(
+                variant=variant, entry=pos_entry, cur_stop=effective_stop,
+                max_high=peak, close=quote.last_price, w=w_mv,
+                bear_shock=bear_shock, atr=sym_atr, initial_stop=init_stop, sma20_above=sma20_ok,
+            )
+            if cand_stop is not None:
+                effective_stop = cand_stop
 
         for bar in bars_after:
             bar_ist = bar.ts.astimezone(IST)
@@ -244,9 +327,15 @@ def step_intraday_book(
             #    Raised AFTER this bar's stop test, so it binds from the next bar
             #    (a stop set on a bar's high cannot have been resting during it).
             peak = max(peak, bar.high)
+            sma20_ok = (
+                True
+                if len(prior_eod_closes) < 19
+                else (bar.close > (sum(prior_eod_closes) + bar.close) / (len(prior_eod_closes) + 1))
+            )
             cand_stop = trail_stop_candidate(
                 variant=variant, entry=pos_entry, cur_stop=effective_stop,
                 max_high=peak, close=bar.close, w=w_mv,
+                bear_shock=bear_shock, atr=sym_atr, initial_stop=init_stop, sma20_above=sma20_ok,
             )
             if cand_stop is not None:
                 effective_stop = cand_stop
@@ -291,7 +380,8 @@ def step_intraday_book(
             )
             ch.insert_df("ev.positions", pos_close_df)
 
-            risk_unit = (pos_entry - orig_stop) if (pos_entry - orig_stop) > 0 else 1.0
+            risk_r = (pos_entry - init_stop) if pos_entry > init_stop else (pos_entry * w_mv.initial_stop_pct)
+            risk_unit = risk_r if risk_r > 0 else 1.0
             r_multiple = round((exit_price - pos_entry) / risk_unit, 4)
             holding_days = max(0, (exit_d - opened_d).days)
 

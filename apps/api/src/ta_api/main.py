@@ -427,9 +427,13 @@ def recommendations() -> dict:
                 ["action", "composite"], descending=[False, True]
             ).head(60)
         from ta_quant.challenger import realistic_display_target
+        from ta_quant.nightly import current_portfolio
 
+        open_syms = {p.symbol for p in current_portfolio(ch).positions}
         rows = []
         for r in _rows(df):
+            if r.get("action") in ("HOLD", "SELL", "TRIM") and r.get("symbol") not in open_syms:
+                continue
             lo_px = float(r.get("entry_lo") or 0.0)
             hi_px = float(r.get("entry_hi") or 0.0)
             st_px = float(r.get("stop") or 0.0)

@@ -546,6 +546,14 @@ def run_nightly(
         else:
             corr_idx = ResidualCorrelationIndex(panel)
 
+        pos_max_highs: dict[str, float] = {}
+        for p in portfolio.positions:
+            p_bars = panel.filter((pl.col("symbol") == p.symbol) & (pl.col("d") > p.opened) & (pl.col("d") <= d))
+            if not p_bars.is_empty():
+                hi_val = p_bars["high"].max()
+                if hi_val is not None:
+                    pos_max_highs[p.symbol] = float(hi_val)
+
         recs = screen_session_v2(
             day_panel_v2,
             d=d,
@@ -562,6 +570,8 @@ def run_nightly(
             max_cards=max_cards,
             run_id=run_id,
             prev_session=prev_session,
+            max_highs=pos_max_highs,
+            regime=regime,
         )
         
         trend_cols = [c for c in (

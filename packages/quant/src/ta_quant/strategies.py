@@ -13,16 +13,16 @@ import importlib
 import inspect
 import json
 import logging
+import math
 import random
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
-from datetime import UTC, date, datetime
+from datetime import date, datetime
 from pathlib import Path
 from typing import Any
 
 import numpy as np
 import polars as pl
-import ta_ledger.risk as _risk_mod
 from ta_core.asof import AsOf
 from ta_core.costs import compute_costs
 from ta_core.enums import HORIZON_SESSIONS, Arm, Horizon, ProductType, Regime, Sleeve
@@ -1082,7 +1082,7 @@ def run_parallel_research_strategies(
                 mgmt_risks=mgmt_risks,
             )
             results.append(res)
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:
             log.exception("research strategy %s failed on %s: %s", spec.strategy_id, d, exc)
             results.append({
                 "strategy_id": spec.strategy_id,
@@ -1162,7 +1162,8 @@ def evaluate_promotion_gates(
     specs = load_strategy_registry(registry_path)
     champ = champion_strategy(specs)
     research = research_strategies(specs)
-    n_trials = max(1, len([s for s in specs if s.enabled]))
+    non_random_specs = [s for s in specs if s.enabled and s.arm != Arm.RANDOM]
+    n_trials = max(1, len(non_random_specs))
 
     try:
         eq_all = ch.query_df(
@@ -1189,6 +1190,15 @@ def evaluate_promotion_gates(
     except Exception as exc:  # noqa: BLE001
         log.warning("could not query PIT ev.outcomes: %s", exc)
         outcomes_all = pl.DataFrame()
+
+    try:
+        strat_pos_all = ch.query_df(
+            "SELECT as_of, strategy_id, arm, symbol, qty, entry, last, stop, opened, horizon, status, pnl "
+            "FROM ev.strategy_positions"
+        )
+    except Exception as exc:  # noqa: BLE001
+        log.warning("could not query ev.strategy_positions: %s", exc)
+        strat_pos_all = pl.DataFrame()
 
     try:
         bench_all = ch.query_pit(
@@ -1224,27 +1234,101 @@ def evaluate_promotion_gates(
         return pl.DataFrame()
 
     def _outcomes_for(spec: StrategySpec) -> pl.DataFrame:
-        if outcomes_all.is_empty():
-            return pl.DataFrame()
-        if "strategy_id" in outcomes_all.columns:
-            sub = outcomes_all.filter(pl.col("strategy_id") == spec.strategy_id)
-            if not sub.is_empty():
-                return sub
-        if "rec_id" in outcomes_all.columns:
-            pref = f"{spec.strategy_id}-"
-            pref_colon = f"{spec.strategy_id}:"
-            sub = outcomes_all.filter(
-                pl.col("rec_id").str.starts_with(pref) | pl.col("rec_id").str.starts_with(pref_colon)
-            )
-            if not sub.is_empty():
-                return sub
-        if "arm" in outcomes_all.columns:
-            return outcomes_all.filter(pl.col("arm") == spec.arm.value)
+        if not outcomes_all.is_empty():
+            if "strategy_id" in outcomes_all.columns:
+                sub = outcomes_all.filter(pl.col("strategy_id") == spec.strategy_id)
+                if not sub.is_empty():
+                    return sub
+            if "rec_id" in outcomes_all.columns:
+                pref = f"{spec.strategy_id}-"
+                pref_colon = f"{spec.strategy_id}:"
+                sub = outcomes_all.filter(
+                    pl.col("rec_id").str.starts_with(pref) | pl.col("rec_id").str.starts_with(pref_colon)
+                )
+                if not sub.is_empty():
+                    return sub
+            if "arm" in outcomes_all.columns:
+                sub = outcomes_all.filter(pl.col("arm") == spec.arm.value)
+                if not sub.is_empty():
+                    return sub
+        if not strat_pos_all.is_empty() and "strategy_id" in strat_pos_all.columns:
+            sp = strat_pos_all.filter(pl.col("strategy_id") == spec.strategy_id)
+            if not sp.is_empty():
+                sp = (
+                    sp.sort("as_of")
+                    .unique(subset=["symbol", "opened"], keep="last")
+                    .filter(pl.col("status") == "CLOSED")
+                )
+                if not sp.is_empty():
+                    synth_rows = []
+                    for r in sp.to_dicts():
+                        ep = float(r.get("entry") or 0.0)
+                        xp = float(r.get("last") or 0.0)
+                        stp = float(r.get("stop") or 0.0)
+                        risk_u = (ep - stp) if ep > stp else (ep * 0.075)
+                        r_mult = ((xp - ep) / risk_u) if risk_u > 0 else 0.0
+                        opened_val = _as_date(r["opened"])
+                        exit_val = _as_date(r["as_of"])
+                        if exit_val <= as_of.d:
+                            synth_rows.append({
+                                "rec_id": f"{spec.strategy_id}-{r['symbol']}-{opened_val}",
+                                "symbol": str(r["symbol"]),
+                                "arm": spec.arm.value,
+                                "horizon": str(r.get("horizon") or "SWING"),
+                                "entry_date": opened_val,
+                                "entry_price": ep,
+                                "exit_date": exit_val,
+                                "exit_price": xp,
+                                "r_multiple": round(r_mult, 4),
+                                "pnl_rupees": float(r.get("pnl") or 0.0),
+                                "uniqueness_w": 1.0,
+                                "stated_conf": 0.5,
+                            })
+                    if synth_rows:
+                        return pl.DataFrame(synth_rows)
         return pl.DataFrame()
 
     champ_curve = _curve_for(champ.strategy_id, fallback_arm=champ.arm.value)
     ctrl_spec = next((s for s in specs if s.strategy_id == "V1_FROZEN_CONTROL"), None)
     ctrl_curve = _curve_for("V1_FROZEN_CONTROL", fallback_arm="FROZEN_CONTROL") if ctrl_spec else pl.DataFrame()
+
+    trial_daily_srs: list[float] = []
+    for sp_spec in non_random_specs:
+        sp_curve = _curve_for(
+            sp_spec.strategy_id,
+            fallback_arm=(
+                sp_spec.arm.value
+                if sp_spec.strategy_id in (champ.strategy_id, "V1_FROZEN_CONTROL")
+                else None
+            ),
+        )
+        if not sp_curve.is_empty() and sp_curve.height >= 10:
+            sp_st = compute_backtest_stats(
+                sp_curve.to_dicts(), [], n_trials=1, initial_equity=initial_equity
+            )
+            if math.isfinite(sp_st.sharpe_annualised):
+                trial_daily_srs.append(sp_st.sharpe_annualised / math.sqrt(252.0))
+    emp_trial_std_sr: float | None = None
+    if len(trial_daily_srs) >= 2:
+        mean_sr = sum(trial_daily_srs) / len(trial_daily_srs)
+        var_sr = sum((x - mean_sr) ** 2 for x in trial_daily_srs) / (len(trial_daily_srs) - 1)
+        if var_sr > 0:
+            emp_trial_std_sr = min(0.05, math.sqrt(var_sr))
+
+    def _window_curve_return(
+        ref_curve: pl.DataFrame, start_d: date, end_d: date, fallback_has_prior: bool
+    ) -> float | None:
+        if ref_curve.is_empty():
+            return None
+        sub = ref_curve.filter((pl.col("d") >= start_d) & (pl.col("d") <= end_d))
+        if sub.is_empty():
+            return None
+        prior = ref_curve.filter(pl.col("d") < start_d).tail(1)
+        if not prior.is_empty():
+            base_eq = float(prior["equity"][0] or 0.0)
+            end_eq = float(sub["equity"][-1] or 0.0)
+            return ((end_eq / base_eq) - 1.0) if base_eq > 0.0 else 0.0
+        return _curve_return(sub, has_prior_anchor=fallback_has_prior, initial_equity=initial_equity)
 
     reports: list[dict[str, Any]] = []
     for spec in research:
@@ -1260,6 +1344,7 @@ def evaluate_promotion_gates(
             outcome_dicts,
             n_trials=n_trials,
             initial_equity=initial_equity,
+            trial_std_sr=emp_trial_std_sr,
         )
 
         bench_ret: float | None = None
@@ -1277,17 +1362,13 @@ def evaluate_promotion_gates(
             if bench_ret is not None:
                 excess_nifty = round(strat_ret - bench_ret, 6)
 
-            if not ctrl_curve.is_empty():
-                ctrl_sub = ctrl_curve.filter((pl.col("d") >= start_d) & (pl.col("d") <= end_d))
-                if not ctrl_sub.is_empty():
-                    ctrl_ret = _curve_return(ctrl_sub, has_prior_anchor=has_prior, initial_equity=initial_equity)
-                    excess_ctrl = round(strat_ret - ctrl_ret, 6)
+            ctrl_ret = _window_curve_return(ctrl_curve, start_d, end_d, has_prior)
+            if ctrl_ret is not None:
+                excess_ctrl = round(strat_ret - ctrl_ret, 6)
 
-            if not champ_curve.is_empty():
-                champ_sub = champ_curve.filter((pl.col("d") >= start_d) & (pl.col("d") <= end_d))
-                if not champ_sub.is_empty():
-                    champ_ret = _curve_return(champ_sub, has_prior_anchor=has_prior, initial_equity=initial_equity)
-                    excess_champ = round(strat_ret - champ_ret, 6)
+            champ_ret = _window_curve_return(champ_curve, start_d, end_d, has_prior)
+            if champ_ret is not None:
+                excess_champ = round(strat_ret - champ_ret, 6)
 
         reasons: list[str] = []
         if n_eff < min_n_eff:

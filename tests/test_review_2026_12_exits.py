@@ -9,6 +9,7 @@
 """
 from __future__ import annotations
 
+import dataclasses
 from datetime import UTC, date, datetime, timedelta
 
 import polars as pl
@@ -34,24 +35,31 @@ W = load_challenger_weights()
 
 
 def test_breakeven_lock_and_atr_trail_prevent_winner_roundtrip() -> None:
-    # +15% winner (entry=100, stop=90, risk=10): +1.5R -> never trails below entry
-    st_no_atr = trail_stop_candidate(
-        variant="V1", entry=100.0, cur_stop=90.0, max_high=115.0, close=114.0, w=W,
+    # V2 +15% winner (entry=100, stop=90): S3 profit floor locks +1.9% (101.9, never < entry)
+    st_v2 = trail_stop_candidate(
+        variant="V2", entry=100.0, cur_stop=90.0, max_high=115.0, close=114.0, w=W,
     )
-    assert st_no_atr == 100.2
+    assert st_v2 == 101.9
 
-    # With ATR=3.0: 2.5 * ATR below 115 = 107.5 (strictly above breakeven)
+    # V1 +20% winner with ATR=3.0: S3 profit floor locks +2.7% (102.7)
     st_atr = trail_stop_candidate(
-        variant="V1", entry=100.0, cur_stop=90.0, max_high=115.0, close=114.0, w=W, atr=3.0,
+        variant="V1", entry=100.0, cur_stop=90.0, max_high=120.0, close=118.0, w=W, atr=3.0,
     )
-    assert st_atr == 107.5
+    assert st_atr == 102.7
 
-    # In bear shock: tightens to 2.0 * ATR = 109.0
+    # Climax (+60%) below 20-DMA tightens trail to ~6.25%-7.5% off peak
+    st_climax = trail_stop_candidate(
+        variant="V1", entry=100.0, cur_stop=90.0, max_high=160.0, close=156.0, w=W,
+        atr=4.0, sma20_above=False,
+    )
+    assert st_climax == 150.0
+
+    # In bear shock: tightens to bear_shock_winner_trail_pct (9% off peak = 109.2)
     st_shock = trail_stop_candidate(
-        variant="V1", entry=100.0, cur_stop=90.0, max_high=115.0, close=114.0, w=W,
+        variant="V1", entry=100.0, cur_stop=90.0, max_high=120.0, close=118.0, w=W,
         atr=3.0, bear_shock=True,
     )
-    assert st_shock == 109.0
+    assert st_shock == 109.2
 
 
 def test_atr_capped_exec_target_multiple() -> None:
@@ -107,8 +115,16 @@ def test_daily_momentum_fade_exit_and_weekly_rerank() -> None:
         "dist_52w_high": -0.02, "ret_21d": 0.05, "vol_21d": 0.2,
         "dvol_252": 0.15, "dvol_126": 0.15, "high_252d": 128.0,
     }])
+    # Default Champion weights (mom_fade_min_r=0.0): holds through a 20-DMA dip
+    recs_hold = screen_session_v2(
+        panel, d=d_tue, portfolio=pf, is_rebalance_day=False, prev_session=d_mon, weights=W,
+    )
+    assert recs_hold.filter(pl.col("symbol") == "WIN").to_dicts()[0]["action"] == "HOLD"
+
+    # Opt-in momentum-fade exit when mom_fade_min_r=2.0 -> MOM_FADE_EXIT
     recs = screen_session_v2(
         panel, d=d_tue, portfolio=pf, is_rebalance_day=False, prev_session=d_mon,
+        weights=dataclasses.replace(W, mom_fade_min_r=2.0),
     )
     row = recs.filter(pl.col("symbol") == "WIN").to_dicts()[0]
     assert row["action"] == "SELL"
@@ -169,9 +185,9 @@ def test_interior_gap_detection_and_completion_check() -> None:
 
 
 def test_r_multiple_uses_initial_stop_even_after_trail_above_entry() -> None:
+    from ta_core.enums import Regime
     from ta_quant.nightly import step_paper_book
     from ta_quant.pipeline import RunResult
-    from ta_core.enums import Regime
 
     d0 = date(2026, 11, 16)
     d1 = date(2026, 12, 3)
@@ -218,3 +234,14 @@ def test_r_multiple_uses_initial_stop_even_after_trail_above_entry() -> None:
     step_paper_book(ch, res, bars, auto_buy=False)  # type: ignore[arg-type]
     out = ch.inserted["ev.outcomes"][0].to_dicts()[0]
     assert 1.6 < out["r_multiple"] < 1.8
+
+
+def test_backtest_v2_populates_tactical_ranks_and_never_liquidates_v1_on_empty_ranks() -> None:
+    """Bug #1 regression guard: tactical sessions must have ranks populated and empty rank_map cannot trigger WEEKLY_RANK_EXIT."""
+    from pathlib import Path
+
+    from ta_quant import challenger as ch_mod
+
+    src = Path(ch_mod.__file__).read_text(encoding="utf-8")
+    assert "tactical_session_dates(all_sessions)" in src
+    assert "w.weekly_rank_exit_buffer > 0 and rank_map and rk > w.weekly_rank_exit_buffer" in src

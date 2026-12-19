@@ -397,20 +397,15 @@ def trail_stop_candidate(
     bear_shock: bool = False,
     atr: float = 0.0,
     initial_stop: float | None = None,
+    sma20_above: bool = True,
 ) -> float | None:
-    """The raised stop for one lot, or None -- the backtest's daily trail, verbatim.
+    """The raised stop for one lot, or None -- shared by backtest, EOD, and 15m intraday.
 
     Tactical (V3/V5): once `max_high > entry * 1.04`, stop = max(entry * 1.002,
     max_high * 0.94).
 
-    Runners (V1/V2/V4):
-      1. Breakeven lock at `+1R` (`w.breakeven_lock_r`): once `max_high >= entry + 1R`,
-         the stop floor is at least `entry * 1.002` so a +1R winner never round-trips
-         into a loss.
-      2. ATR trail (`w.trail_atr_mult` = 2.5x ATR early, tightening to
-         `w.profit_lock_atr_mult` = 2.0x ATR post-Target-1 or in bear shock) whenever
-         `atr > 0`. Falls back to stage percentage trail (`runner_stage_rules` /
-         `bear_shock_winner_trail_pct`) when `atr <= 0`.
+    Runners (V1/V2/V4): delegates to `challenger.runner_ratchet_stop` (continuous
+    NATR-adaptive Chandelier trail + progressive zero-loss profit floor).
 
     Two guards prevent a trail from becoming an exit: the candidate must be strictly
     above `cur_stop` (stops only ever rise), and below `close * 0.998`.
@@ -423,44 +418,41 @@ def trail_stop_candidate(
     100.2
     >>> trail_stop_candidate(variant="V3", entry=100.0, cur_stop=94.0, max_high=103.9, close=103.0, w=w) is None
     True
-    >>> trail_stop_candidate(variant="V1", entry=100.0, cur_stop=92.0, max_high=120.0, close=118.0, w=w)
-    100.2
+    >>> trail_stop_candidate(variant="V1", entry=100.0, cur_stop=92.0, max_high=115.0, close=114.0, w=w)
+    95.45
+    >>> trail_stop_candidate(variant="V2", entry=100.0, cur_stop=92.0, max_high=115.0, close=114.0, w=w)
+    101.9
     >>> trail_stop_candidate(variant="V1", entry=100.0, cur_stop=92.0, max_high=120.0, close=118.0, w=w, atr=3.0)
-    112.5
+    102.7
     >>> trail_stop_candidate(variant="V1", entry=100.0, cur_stop=92.0, max_high=120.0, close=118.0, w=w, bear_shock=True)
     109.2
     >>> trail_stop_candidate(variant="V1", entry=100.0, cur_stop=92.0, max_high=120.0, close=109.3, w=w, bear_shock=True) is None
     True
     """
+    del initial_stop
     if entry <= 0 or max_high <= 0:
         return None
     if variant in TACTICAL_VARIANTS:
         if max_high <= entry * (1.0 + TACTICAL_TRAIL_ACTIVATE_GAIN):
             return None
         cs = max(round(entry * TACTICAL_BREAKEVEN_MULT, 2), round(max_high * (1.0 - TACTICAL_TRAIL_PCT), 2))
-    else:
-        base_stop = initial_stop if (initial_stop is not None and entry > initial_stop) else cur_stop
-        risk_r = (entry - base_stop) if entry > base_stop else (entry * w.initial_stop_pct)
-        at_breakeven = risk_r > 0 and max_high >= entry + w.breakeven_lock_r * risk_r
-        armed = at_breakeven or (max_high > entry * (1.0 + w.trail_activate_gain_pct))
-        if not armed:
-            return None
-        be_floor = round(entry * TACTICAL_BREAKEVEN_MULT, 2) if at_breakeven else 0.0
-        stage_tr, active_dma = runner_stage_rules(entry, cur_stop, max_high, w)
-        if atr > 0:
-            atr_mult = (
-                w.profit_lock_atr_mult
-                if (bear_shock or active_dma < w.sma_exit_window)
-                else w.trail_atr_mult
-            )
-            trail_px = round(max_high - atr_mult * atr, 2)
-        else:
-            eff = min(stage_tr, w.bear_shock_winner_trail_pct) if bear_shock else stage_tr
-            trail_px = round(max_high * (1.0 - eff), 2)
-        cs = max(be_floor, trail_px)
-    if cs > cur_stop and cs < close * TRAIL_CLOSE_GUARD:
-        return cs
-    return None
+        if cs > cur_stop and cs < close * TRAIL_CLOSE_GUARD:
+            return cs
+        return None
+    from .challenger import runner_ratchet_stop
+
+    return runner_ratchet_stop(
+        variant=variant,
+        entry=entry,
+        cur_stop=cur_stop,
+        max_high=max_high,
+        close=close,
+        w=w,
+        atr=atr,
+        sma20_above=sma20_above,
+        bear_shock=bear_shock,
+        close_guard=TRAIL_CLOSE_GUARD,
+    )
 
 
 def max_hold_sessions(variant: str, w: ChallengerWeights) -> int:
@@ -1420,9 +1412,10 @@ def step_paper_book(
                 )
                 break
 
-            # Partial exit at +2R for runners (sell 50%, keep remainder running with stop >= breakeven)
+            # Partial exit at +2R for runners (opt-in when w_mv.partial_exit_r > 0)
             if (
-                variant not in TACTICAL_VARIANTS
+                w_mv.partial_exit_r > 0
+                and variant not in TACTICAL_VARIANTS
                 and not did_partial
                 and symbol not in partial_exited_syms
                 and pos_qty >= 2
@@ -1637,15 +1630,22 @@ def step_paper_book(
             # high since entry; `cur_stop` is the stop resting before tonight, as
             # `runner_stage_rules` reads `lot.stop` before the update.
             if last_bar_d == res.d:
+                sym_closes = (
+                    bars.filter((pl.col("symbol") == symbol) & (pl.col("d") <= res.d))
+                    .sort("d")
+                    .tail(20)["close"]
+                    .to_list()
+                )
+                sma20_ok = True if len(sym_closes) < 20 else (last_close > (sum(sym_closes) / len(sym_closes)))
                 cand = trail_stop_candidate(
                     variant=variant, entry=pos_entry, cur_stop=pos_stop, max_high=max_high,
                     close=last_close, w=w_mv, bear_shock=bear_shock,
-                    atr=sym_atr, initial_stop=init_stop,
+                    atr=sym_atr, initial_stop=init_stop, sma20_above=sma20_ok,
                 )
                 if cand is not None and cand > effective_stop:
                     effective_stop = cand
                     trail_notes.append(
-                        f"{variant} {'tactical 6%' if variant in TACTICAL_VARIANTS else 'ATR/BE runner'} trail "
+                        f"{variant} {'tactical 6%' if variant in TACTICAL_VARIANTS else 'NATR ratchet'} trail "
                         f"off high {max_high}{' (bear-shock tightened)' if bear_shock and variant not in TACTICAL_VARIANTS else ''}"
                     )
             if effective_stop > pos_stop:
@@ -1931,28 +1931,10 @@ def step_paper_book(
         open_symbols = {p.symbol for p in pf_pre_buy.positions}
         ind_counts: dict[str, int] = {}
         ind_heat_rs: dict[str, float] = {}
-        horizon_slots: dict[str, int] = {"POSITIONAL": 0, "SWING": 0}
-        horizon_notional: dict[str, float] = {"POSITIONAL": 0.0, "SWING": 0.0}
-        horizon_heat_rs: dict[str, float] = {"POSITIONAL": 0.0, "SWING": 0.0}
         for p in pf_pre_buy.positions:
             ind_counts[p.industry] = ind_counts.get(p.industry, 0) + 1
             ind_heat_rs[p.industry] = ind_heat_rs.get(p.industry, 0.0) + p.principal_risk_rupees
-            h_key = "SWING" if p.horizon == "SWING" else "POSITIONAL"
-            horizon_slots[h_key] += 1
-            horizon_notional[h_key] += p.notional
-            horizon_heat_rs[h_key] += p.principal_risk_rupees
         cur_heat_rs = pf_pre_buy.principal_heat
-
-        from ta_ledger.adaptive_risk import dynamic_sleeve_budgets
-        from ta_quant.regime import regime_on
-
-        idx_reg_now = regime_on(
-            load_index_regime(ch, res.d, a_run), res.d
-        )[0] if pf_pre_buy.equity > 0 else None
-        sleeve_budgets = dynamic_sleeve_budgets(
-            regime=idx_reg_now or res.regime,
-            index_vol_annual=0.14,
-        )
 
         for rec in res.recommendations.iter_rows(named=True):
             if rec["action"] != "BUY" or int(rec.get("qty") or 0) <= 0:
@@ -1993,20 +1975,6 @@ def step_paper_book(
                          sym, notional, rec_notional)
                 continue
             trade_risk_rs = max(0.0, (entry_price - stop) * qty)
-            h_key = "SWING" if rec_horizon == "SWING" else "POSITIONAL"
-            h_budget = sleeve_budgets[h_key]
-            if (
-                horizon_slots[h_key] >= int(h_budget["slot_cap"])
-                or horizon_notional[h_key] + notional > pf_pre_buy.equity * h_budget["equity_cap_pct"] + 1.0
-                or horizon_heat_rs[h_key] + trade_risk_rs > pf_pre_buy.equity * h_budget["heat_cap_pct"] + 1.0
-            ):
-                log.info(
-                    "skip BUY %s: %s sleeve cap reached (slots=%d/%d, eq=%.1f%%/%.1f%%)",
-                    sym, h_key, horizon_slots[h_key], int(h_budget["slot_cap"]),
-                    (horizon_notional[h_key] / max(pf_pre_buy.equity, 1.0)) * 100,
-                    h_budget["equity_cap_pct"] * 100,
-                )
-                continue
             if (
                 notional * ENTRY_CASH_BUFFER > avail_cash
                 or ind_heat_rs.get(ind, 0.0) + trade_risk_rs > max_ind_heat_rs + 1.0
@@ -2072,9 +2040,6 @@ def step_paper_book(
             open_symbols.add(sym)
             ind_counts[ind] = ind_counts.get(ind, 0) + 1
             ind_heat_rs[ind] = ind_heat_rs.get(ind, 0.0) + trade_risk_rs
-            horizon_slots[h_key] += 1
-            horizon_notional[h_key] += notional
-            horizon_heat_rs[h_key] += trade_risk_rs
             cur_heat_rs += trade_risk_rs
             avail_cash -= notional * ENTRY_CASH_BUFFER
 

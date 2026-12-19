@@ -141,11 +141,12 @@ def test_tactical_and_runner_trail_differently_on_the_same_path() -> None:
     # V3/V5: armed above +4%, 6% under the high, never below entry + 0.2%.
     assert trail_stop_candidate(variant="V3", **kw) == 100.2
     assert trail_stop_candidate(variant="V5", **kw) == 100.2
-    # Runners (V1/V2/V4) are not armed below +1R (+6% here) and +trail_activate_gain_pct (8%).
+    # Runners (V1/V2/V4) stay unarmed at <= +8% (trail_activate_gain_pct).
     for v in ("V1", "V2", "V4"):
         assert trail_stop_candidate(variant=v, **kw) is None
-    # Once a runner reaches +1R (106+), breakeven lock arms at entry * 1.002.
-    assert trail_stop_candidate(variant="V1", entry=100.0, cur_stop=94.0, max_high=107.0, close=106.0, w=W) == 100.2
+    # Once a runner clears its variant threshold, V1 trails 17% (95.45) and V2 locks >= entry + 0.4% (101.9).
+    assert trail_stop_candidate(variant="V1", entry=100.0, cur_stop=94.0, max_high=115.0, close=114.0, w=W) == 95.45
+    assert trail_stop_candidate(variant="V2", entry=100.0, cur_stop=94.0, max_high=115.0, close=114.0, w=W) == 101.9
 
 
 def test_trail_never_lowers_and_never_sits_at_the_close() -> None:
@@ -232,8 +233,8 @@ def test_bear_shock_needs_both_the_regime_and_weak_breadth() -> None:
 
 def test_bear_shock_tightens_runners_only() -> None:
     kw = {"entry": 100.0, "cur_stop": 90.0, "max_high": 120.0, "close": 118.0, "w": W}
-    # Calm runner at +2R locks at least breakeven (100.2) rather than 99.6 below entry.
-    assert trail_stop_candidate(variant="V1", **kw) == 100.2
+    # Calm runner at +20% ratchets via S3 profit-spline (102.7).
+    assert trail_stop_candidate(variant="V1", **kw) == 102.7
     assert trail_stop_candidate(variant="V1", bear_shock=True, **kw) == round(120.0 * (1 - W.bear_shock_winner_trail_pct), 2)
     assert trail_stop_candidate(variant="V3", bear_shock=True, **kw) == trail_stop_candidate(variant="V3", **kw)
 
@@ -246,7 +247,7 @@ def test_eod_book_applies_bear_tightening_from_the_live_macro_state(monkeypatch:
     monkeypatch.setattr(nightly, "live_macro_state", lambda *_a, **_k: ("BEAR_HIGH_VOL_SHOCK", 0.30))
     shock = _FakeCH(_pos(sleeve="MOMENTUM_BREAKOUT", stop=90.0, horizon="POSITIONAL"))
     step_paper_book(shock, _res(d1), bars, auto_buy=False)
-    assert calm.ledger("STOP_TRAILED")[0]["new_stop"] == 100.2
+    assert calm.ledger("STOP_TRAILED")[0]["new_stop"] == 102.7
     assert shock.ledger("STOP_TRAILED")[0]["new_stop"] == 109.2
 
 
@@ -385,3 +386,55 @@ def test_entry_floor_is_split_by_variant_and_rejects_rather_than_resizes(
         assert fills[0]["qty"] == qty  # never resized
         expect_mult = 1.35 if sleeve == "MEAN_REVERSION" else W.target_multiple
         assert fills[0]["exec_target"] == round(100.0 * expect_mult, 2)
+
+
+def test_intraday_second_sync_remembers_morning_and_prior_eod_peak_without_retroactive_stopout() -> None:
+    """Second 15m sync keeps morning peak, never re-tests morning lows, and uses initial stop for r_multiple."""
+    opened_ts = datetime(2026, 11, 2, 13, 0, tzinfo=UTC)
+    mtm_ts = datetime(2026, 11, 3, 4, 30, tzinfo=UTC)  # 10:00 IST
+    positions = pl.DataFrame([
+        {
+            "as_of": opened_ts, "symbol": "ABC", "industry": "Metals", "qty": 100,
+            "entry": 100.0, "last": 100.0, "stop": 90.0, "target": 500.0,
+            "opened": OPENED, "horizon": "POSITIONAL", "sleeve": "MOMENTUM_BREAKOUT",
+            "status": "OPEN", "pnl": 0.0,
+        },
+        {
+            "as_of": mtm_ts, "symbol": "ABC", "industry": "Metals", "qty": 100,
+            "entry": 100.0, "last": 117.0, "stop": 101.5, "target": 500.0,
+            "opened": OPENED, "horizon": "POSITIONAL", "sleeve": "MOMENTUM_BREAKOUT",
+            "status": "OPEN", "pnl": 1700.0,
+        },
+    ])
+    events = pl.DataFrame([{
+        "seq": 1, "ts": opened_ts, "run_id": "r0", "kind": "ENTRY_FILL",
+        "payload": json.dumps({"d": str(OPENED), "symbol": "ABC", "stop": 90.0}),
+        "prev_hash": "0" * 64, "hash": "a" * 64,
+    }])
+    ch = _FakeCH(positions, events=events)
+    # 09:30 IST bar had low=99.5 (below 101.5, BEFORE stop was raised) and high=120.0.
+    # 10:15 IST bar holds above 101.5 -> should NOT retroactively stop out on 09:30 low,
+    # and should ratchet stop up to 102.7 off the remembered 120.0 peak!
+    b_morning = IntradayBar(ts=datetime(2026, 11, 3, 4, 0, tzinfo=UTC), open=101.0, high=120.0, low=99.5, close=117.0, volume=1000)
+    b_hold = IntradayBar(ts=datetime(2026, 11, 3, 4, 45, tzinfo=UTC), open=116.0, high=118.0, low=115.0, close=116.0, volume=1000)
+    q_hold = IntradayQuote(
+        symbol="ABC", session_date=date(2026, 11, 3), last_price=116.0, day_high=120.0,
+        day_low=99.5, as_of=datetime(2026, 11, 3, 4, 45, tzinfo=UTC), source="yahoo_15m",
+        bars=(b_morning, b_hold),
+    )
+    res_hold = step_intraday_book(ch, {"ABC": q_hold}, now_utc=datetime(2026, 11, 3, 4, 45, tzinfo=UTC))
+    assert res_hold["closed"] == []
+    assert res_hold["trailed"] == ["ABC"]
+    assert ch.ledger("STOP_TRAILED")[0]["new_stop"] == 102.7
+
+    # Third sync at 10:30 IST hits the ratcheted 102.7 stop -> closes with r_multiple vs initial stop 90.0
+    b_exit = IntradayBar(ts=datetime(2026, 11, 3, 5, 0, tzinfo=UTC), open=106.0, high=106.5, low=102.0, close=102.5, volume=1000)
+    q_exit = IntradayQuote(
+        symbol="ABC", session_date=date(2026, 11, 3), last_price=102.5, day_high=120.0,
+        day_low=99.5, as_of=datetime(2026, 11, 3, 5, 0, tzinfo=UTC), source="yahoo_15m",
+        bars=(b_morning, b_hold, b_exit),
+    )
+    res_exit = step_intraday_book(ch, {"ABC": q_exit}, now_utc=datetime(2026, 11, 3, 5, 0, tzinfo=UTC))
+    assert res_exit["closed"] == ["ABC"]
+    out = ch.inserts["ev.outcomes"][0].to_dicts()[0]
+    assert out["r_multiple"] == pytest.approx((102.7 - 100.0) / 10.0, abs=0.01)

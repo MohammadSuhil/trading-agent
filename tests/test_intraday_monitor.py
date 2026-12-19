@@ -135,11 +135,11 @@ def test_intraday_two_stage_trailing_stop_gives_early_room_and_locks_post_target
         as_of=datetime(2026, 11, 17, 9, 30, tzinfo=UTC),
         source="yahoo_15m",
         bars=(
-            # Bar 1: +16% (116 < +27% Target 1) -> wide 17% trail raises stop to 116 * 0.83 = 96.28
+            # Bar 1: +16% -> V1 profit floor locks 100.5
             IntradayBar(ts=datetime(2026, 11, 17, 4, 0, tzinfo=UTC), open=101.0, high=116.0, low=100.5, close=114.0, volume=10000),
-            # Bar 2: normal pullback to 101.0 (> 96.28) -> NOT shaken out early! Rallies to 130 (+30% >= +27%) -> tight 12% trail = 114.40!
+            # Bar 2: pullback to 101.0 (> 100.5) -> NOT shaken out! Rallies to 130 (+30%) -> S3 spline = 114.76!
             IntradayBar(ts=datetime(2026, 11, 17, 6, 0, tzinfo=UTC), open=114.0, high=130.0, low=101.0, close=128.0, volume=12000),
-            # Bar 3: afternoon reversal to 113.0 (<= 114.40) -> exits in locked profit at 114.40!
+            # Bar 3: afternoon reversal to 113.0 (<= 114.76) -> exits in locked profit at 114.76!
             IntradayBar(ts=datetime(2026, 11, 17, 8, 45, tzinfo=UTC), open=127.0, high=127.5, low=113.0, close=113.5, volume=15000),
         ),
     )
@@ -148,7 +148,7 @@ def test_intraday_two_stage_trailing_stop_gives_early_room_and_locks_post_target
     ev = pl.concat(ch.inserts["ev.ledger_events"])
     payload = json.loads(ev.filter(pl.col("kind") == "EXIT_FILL")["payload"][0])
     assert payload["barrier_hit"] == "DOWN"
-    assert payload["price"] == 114.40
+    assert payload["price"] == 114.76
     assert payload["pnl_rupees"] > 6_000
 
 
