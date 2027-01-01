@@ -353,8 +353,8 @@ Materialized daily feature store (`md.features_1d`) and ML factor catalog.
 Intraday 15-minute position monitor for active open positions.
 
 - `is_nse_market_hours(now_utc: datetime | None=None) -> bool` -- True when `now_utc` falls within Mon-Fri 09:15..15:45 IST.
-- `step_intraday_book(ch: GuardedClient, quotes: dict[str, IntradayQuote], *, now_utc: datetime | None=None, run_id: str | None=None) -> dict[str, Any]` -- Advance open positions against live 15-minute quotes & candles.
-- `sync_intraday_positions(ch: GuardedClient | None=None, *, force: bool=False, interval: str='15m', raw_root: str='data/raw', now_utc: datetime | None=None) ->...` -- Fetch free live 15m data for active open positions and step the paper book.
+- `step_intraday_book(ch: GuardedClient, quotes: dict[str, IntradayQuote], *, now_utc: datetime | None=None, run_id: str | None=None, allow_stale_eod: bool=Fals...` -- Advance open positions against live 15-minute quotes & candles.
+- `sync_intraday_positions(ch: GuardedClient | None=None, *, force: bool=False, interval: str='15m', raw_root: str='data/raw', now_utc: datetime | None=None, al...` -- Fetch free live 15m data for active open positions and step the paper book.
 
 ### `packages/quant/src/ta_quant/learning.py`
 

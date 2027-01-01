@@ -191,3 +191,119 @@ def test_realistic_display_target_produces_sensible_rr_instead_of_5x() -> None:
     assert 1727.72 < tgt <= 1677.4 * 1.35
     rr = round((tgt - 1677.4) / (1677.4 - 1540.52), 2)
     assert 2.0 <= rr <= 4.0
+
+
+class _StaleEodFakeCH(_FakeCH):
+    def __init__(self, positions: pl.DataFrame, latest_rec_d: date, latest_bar_d: date) -> None:
+        super().__init__(positions)
+        self._latest_rec_d = latest_rec_d
+        self._latest_bar_d = latest_bar_d
+
+    def query_pit(self, table: str, *_a: object, **_k: object) -> pl.DataFrame:
+        if table == "ev.recommendations":
+            return pl.DataFrame({"hi": [self._latest_rec_d]})
+        if table == "md.bars_1d":
+            return pl.DataFrame({"hi": [self._latest_bar_d]})
+        return pl.DataFrame()
+
+
+def test_intraday_skips_when_eod_is_stale_preventing_cupid_crash_exit() -> None:
+    """When nightly missed 2+ weekdays (e.g. Dec 18 -> Dec 31), intraday monitor
+    must refuse to close stale OPEN lots at Dec 31's gap-down price."""
+    ch = _StaleEodFakeCH(
+        positions=pl.DataFrame([{
+            "as_of": datetime(2026, 12, 19, 6, 38, tzinfo=UTC),
+            "symbol": "CUPID",
+            "industry": "Healthcare",
+            "qty": 91,
+            "entry": 430.95,
+            "last": 442.85,
+            "stop": 387.86,
+            "target": 948.09,
+            "opened": date(2026, 12, 17),
+            "horizon": "POSITIONAL",
+            "sleeve": "MOMENTUM_BREAKOUT",
+            "status": "OPEN",
+            "pnl": 1082.9,
+        }]),
+        latest_rec_d=date(2026, 12, 18),
+        latest_bar_d=date(2026, 12, 18),
+    )
+    quote = IntradayQuote(
+        symbol="CUPID",
+        session_date=date(2026, 12, 31),
+        last_price=198.15,
+        day_high=292.05,
+        day_low=198.15,
+        as_of=datetime(2026, 12, 31, 10, 14, tzinfo=UTC),
+        source="yahoo_15m",
+        bars=(
+            IntradayBar(
+                ts=datetime(2026, 12, 31, 3, 45, tzinfo=UTC),
+                open=289.65, high=292.05, low=280.0, close=285.0, volume=100000,
+            ),
+        ),
+    )
+    res = step_intraday_book(ch, {"CUPID": quote}, now_utc=datetime(2026, 12, 31, 10, 14, tzinfo=UTC))
+    assert res["skipped"] is True
+    assert "stale EOD" in res["reason"]
+    assert res["closed"] == []
+    assert "ev.positions" not in ch.inserts
+    assert "ev.ledger_events" not in ch.inserts
+
+
+def test_step_paper_book_blocks_duplicate_rebuy_on_overlapping_closed_lot() -> None:
+    """Catch-up on Dec 21 must not re-buy CUPID if a Dec 17 lot was already closed on Dec 31."""
+    from types import SimpleNamespace
+
+    from ta_core.enums import Regime
+    from ta_quant.nightly import step_paper_book
+
+    ch = _FakeCH(pl.DataFrame([{
+        "as_of": datetime(2026, 12, 31, 10, 14, tzinfo=UTC),
+        "symbol": "CUPID",
+        "industry": "Healthcare",
+        "qty": 91,
+        "entry": 430.95,
+        "last": 289.65,
+        "stop": 387.86,
+        "target": 948.09,
+        "opened": date(2026, 12, 17),
+        "horizon": "POSITIONAL",
+        "sleeve": "MOMENTUM_BREAKOUT",
+        "status": "CLOSED",
+        "pnl": -12947.47,
+    }]))
+    recs = pl.DataFrame([{
+        "symbol": "CUPID",
+        "industry": "Healthcare",
+        "action": "BUY",
+        "qty": 90,
+        "entry_lo": 431.7,
+        "entry_hi": 431.7,
+        "stop": 388.53,
+        "target": 561.21,
+        "horizon": "POSITIONAL",
+        "sleeve": "MOMENTUM_BREAKOUT",
+        "reasons": ["V2_POS"],
+        "afford_note": "V2 slot",
+    }])
+    bars = pl.DataFrame([{
+        "d": date(2026, 12, 21),
+        "symbol": "CUPID",
+        "open": 442.85,
+        "high": 444.25,
+        "low": 430.0,
+        "close": 431.7,
+        "turnover": 2e8,
+    }])
+    res = SimpleNamespace(
+        run_id="TEST-CATCHUP",
+        d=date(2026, 12, 21),
+        as_of=datetime(2026, 12, 31, 13, 15, tzinfo=UTC),
+        regime=Regime.CHOP,
+        recommendations=recs,
+    )
+    step_paper_book(ch, res, bars, auto_buy=True)
+    assert "ev.positions" not in ch.inserts
+    assert "ev.ledger_events" not in ch.inserts

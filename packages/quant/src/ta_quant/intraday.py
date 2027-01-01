@@ -94,6 +94,65 @@ def _as_date(v: Any) -> date:
     return datetime.strptime(str(v)[:10], "%Y-%m-%d").date()
 
 
+def _intervening_weekdays(start_d: date, end_d: date) -> int:
+    """Count Mon-Fri dates strictly between `start_d` and `end_d`."""
+    if end_d <= start_d + timedelta(days=1):
+        return 0
+    cur = start_d + timedelta(days=1)
+    n = 0
+    while cur < end_d:
+        if cur.weekday() < 5:
+            n += 1
+        cur += timedelta(days=1)
+    return n
+
+
+def _eod_staleness_reason(
+    ch: GuardedClient,
+    as_of: datetime,
+    session_date: date,
+) -> str | None:
+    """Return a human-readable skip reason if EOD nightly is behind `session_date`.
+
+    Prevents `ta intraday` from closing stale OPEN positions at today's crash price
+    when `ta daily` missed earlier sessions where the stop was already cleanly hit.
+    """
+    if not hasattr(ch, "query_pit"):
+        return None
+    a = AsOf(as_of)
+    latest_rec_d: date | None = None
+    latest_bar_d: date | None = None
+    try:
+        rdf = ch.query_pit("ev.recommendations", a, columns="max(d) AS hi")
+        if not rdf.is_empty() and rdf["hi"][0] is not None:
+            d_val = _as_date(rdf["hi"][0])
+            if d_val > date(1970, 1, 2):
+                latest_rec_d = d_val
+    except Exception:  # noqa: BLE001
+        latest_rec_d = None
+    try:
+        bdf = ch.query_pit("md.bars_1d", a, columns="max(d) AS hi")
+        if not bdf.is_empty() and bdf["hi"][0] is not None:
+            d_val = _as_date(bdf["hi"][0])
+            if d_val > date(1970, 1, 2):
+                latest_bar_d = d_val
+    except Exception:  # noqa: BLE001
+        latest_bar_d = None
+
+    if latest_rec_d is not None and latest_bar_d is not None and latest_bar_d > latest_rec_d:
+        return (
+            f"stale EOD: bars ingested through {latest_bar_d} but nightly last ran {latest_rec_d}; "
+            "run `ta daily` before intraday sync"
+        )
+    anchor_d = min(d for d in (latest_rec_d, latest_bar_d) if d is not None) if (latest_rec_d or latest_bar_d) else None
+    if anchor_d is not None and _intervening_weekdays(anchor_d, session_date) >= 2:
+        return (
+            f"stale EOD: nightly last ran {anchor_d} ({_intervening_weekdays(anchor_d, session_date)} "
+            f"missed weekdays before {session_date}); run `ta daily` before intraday sync"
+        )
+    return None
+
+
 def _post_entry_bars(
     pos: dict[str, Any],
     quote: IntradayQuote,
@@ -138,9 +197,26 @@ def step_intraday_book(
     *,
     now_utc: datetime | None = None,
     run_id: str | None = None,
+    allow_stale_eod: bool = False,
 ) -> dict[str, Any]:
     """Advance open positions against live 15-minute quotes & candles."""
     as_of = now_utc or datetime.now(UTC)
+    if not allow_stale_eod:
+        snap_session_d = max((q.session_date for q in quotes.values()), default=as_of.astimezone(IST).date())
+        stale_reason = _eod_staleness_reason(ch, as_of, snap_session_d)
+        if stale_reason is not None:
+            log.warning("intraday skipped: %s", stale_reason)
+            return {
+                "ok": True,
+                "skipped": True,
+                "reason": stale_reason,
+                "synced_at": as_of.isoformat(),
+                "n_open_checked": 0,
+                "quotes_fetched": len(quotes),
+                "updated": [],
+                "trailed": [],
+                "closed": [],
+            }
     rid = run_id or f"INTRA-{uuid.uuid4().hex[:8]}"
     w_mv = load_challenger_weights()
 
@@ -583,6 +659,7 @@ def sync_intraday_positions(
     interval: str = "15m",
     raw_root: str = "data/raw",
     now_utc: datetime | None = None,
+    allow_stale_eod: bool = False,
 ) -> dict[str, Any]:
     """Fetch free live 15m data for active open positions and step the paper book."""
     as_of = now_utc or datetime.now(UTC)
@@ -601,6 +678,20 @@ def sync_intraday_positions(
     own_ch = ch is None
     client = ch or GuardedClient()
     try:
+        if not allow_stale_eod:
+            stale_reason = _eod_staleness_reason(client, as_of, as_of.astimezone(IST).date())
+            if stale_reason is not None:
+                log.warning("intraday skipped: %s", stale_reason)
+                return {
+                    "ok": True,
+                    "skipped": True,
+                    "reason": stale_reason,
+                    "synced_at": as_of.isoformat(),
+                    "quotes_fetched": 0,
+                    "updated": [],
+                    "trailed": [],
+                    "closed": [],
+                }
         pf = current_portfolio(client)
         open_syms = [p.symbol for p in pf.positions]
         if not open_syms:
@@ -624,7 +715,7 @@ def sync_intraday_positions(
             except Exception as e:  # noqa: BLE001
                 log.warning("could not persist intraday 15m bars into md.bars_1m: %s", e)
 
-        return step_intraday_book(client, quotes, now_utc=as_of)
+        return step_intraday_book(client, quotes, now_utc=as_of, allow_stale_eod=allow_stale_eod)
     finally:
         if own_ch:
             client.close()

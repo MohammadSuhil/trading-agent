@@ -1929,6 +1929,18 @@ def step_paper_book(
         avail_cash = pf_pre_buy.cash - pf_pre_buy.equity * TIERED_DEFAULT.cash_floor_pct
 
         open_symbols = {p.symbol for p in pf_pre_buy.positions}
+        # During catch-up sessions (`res.d < today`), block duplicate re-entry on any symbol
+        # that ALREADY had a lot open on `res.d` (opened <= res.d and closed on/after res.d).
+        overlapping_symbols: set[str] = set()
+        if not pos_df.is_empty():
+            latest_lots = pos_df.sort("as_of").unique(subset=["symbol", "opened"], keep="last")
+            for lot in latest_lots.iter_rows(named=True):
+                lot_opened = _as_date(lot["opened"])
+                lot_status = str(lot.get("status") or "")
+                lot_as_of_d = _as_date(lot["as_of"])
+                if lot_opened <= res.d and (lot_status == "OPEN" or lot_as_of_d >= res.d):
+                    overlapping_symbols.add(str(lot["symbol"]))
+        blocked_buy_symbols = open_symbols | overlapping_symbols
         ind_counts: dict[str, int] = {}
         ind_heat_rs: dict[str, float] = {}
         for p in pf_pre_buy.positions:
@@ -1941,7 +1953,7 @@ def step_paper_book(
                 continue
             sym = str(rec["symbol"])
             ind = str(rec.get("industry") or "")
-            if sym in open_symbols or len(open_symbols) >= max_positions:
+            if sym in blocked_buy_symbols or len(open_symbols) >= max_positions:
                 continue
             if ind_counts.get(ind, 0) >= max_per_ind:
                 continue
@@ -2038,6 +2050,7 @@ def step_paper_book(
             curr_seq += 1
             curr_prev_hash = event.hash
             open_symbols.add(sym)
+            blocked_buy_symbols.add(sym)
             ind_counts[ind] = ind_counts.get(ind, 0) + 1
             ind_heat_rs[ind] = ind_heat_rs.get(ind, 0.0) + trade_risk_rs
             cur_heat_rs += trade_risk_rs
