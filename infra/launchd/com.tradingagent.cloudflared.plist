@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>com.tradingagent.cloudflared</string>
+
+  <key>ProgramArguments</key>
+  <array>
+    <string>/bin/zsh</string>
+    <string>-c</string>
+    <string>if [ -f "$HOME/.cloudflared/config.yml" ]; then exec /opt/homebrew/bin/cloudflared tunnel --no-autoupdate --config "$HOME/.cloudflared/config.yml" run; else exec /opt/homebrew/bin/cloudflared tunnel --no-autoupdate --url http://127.0.0.1:8000; fi</string>
+  </array>
+
+  <key>WorkingDirectory</key><string>/Users/msuhi00/Projects/trading-agent</string>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><true/>
+  <key>ThrottleInterval</key><integer>15</integer>
+
+  <key>StandardOutPath</key><string>/Users/msuhi00/Projects/trading-agent/data/logs/cloudflared.log</string>
+  <key>StandardErrorPath</key><string>/Users/msuhi00/Projects/trading-agent/data/logs/cloudflared.err.log</string>
+
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>PATH</key><string>/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+    <key>HOME</key><string>/Users/msuhi00</string>
+  </dict>
+</dict>
+</plist>

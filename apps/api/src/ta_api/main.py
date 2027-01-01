@@ -42,7 +42,7 @@ from ta_core.asof import AsOf
 from ta_core.enums import Regime
 from ta_core.glossary import as_dict
 from ta_datafeed.store import GuardedClient
-from ta_ledger.risk import DEFAULT, Portfolio, rule_states
+from ta_ledger.risk import DEFAULT, TIERED_DEFAULT, Portfolio, rule_states
 
 log = logging.getLogger(__name__)
 
@@ -356,8 +356,8 @@ def screener(limit: int = 50) -> dict:
         run_id = _latest_run(ch, a, d)
         recs = ch.query_pit(
             RECS, a,
-            columns="symbol, name, industry, entry_hi AS close, composite, sleeve, "
-                    "reasons, rr, expectancy_atr, action",
+            columns="symbol, name, industry, horizon, entry_lo, entry_hi, stop, target, atr14, "
+                    "entry_hi AS close, composite, sleeve, reasons, rr, expectancy_atr, action",
             where=f"d = '{d}' AND run_id = '{run_id}'",
             order_by="composite DESC", limit=limit,
         ) if run_id else pl.DataFrame()
@@ -375,8 +375,22 @@ def screener(limit: int = 50) -> dict:
                     on="symbol", how="left")
               .sort("composite", descending=True)
               if not recs.is_empty() else recs)
+        from ta_quant.challenger import realistic_display_target
+
         rows = _rows(df)
         for r in rows:
+            lo_px = float(r.get("entry_lo") or 0.0)
+            hi_px = float(r.get("entry_hi") or 0.0)
+            st_px = float(r.get("stop") or 0.0)
+            tg_px = float(r.get("target") or 0.0)
+            if r.get("horizon") == "POSITIONAL" and hi_px > 0 and tg_px >= hi_px * 1.8:
+                mid_px = round((lo_px + hi_px) / 2.0, 2) if lo_px > 0 else hi_px
+                disp_tg = realistic_display_target(
+                    mid_px, st_px, "POSITIONAL", entry_hi=hi_px, atr=float(r.get("atr14") or 0.0)
+                )
+                r["rr"] = round((disp_tg - mid_px) / max(0.01, mid_px - st_px), 2)
+            for tmp_k in ("horizon", "entry_lo", "entry_hi", "stop", "target", "atr14"):
+                r.pop(tmp_k, None)
             r.setdefault("ret_1d", None)
             r.setdefault("ret_21d", None)
             r.setdefault("rvol_20", None)
@@ -398,7 +412,7 @@ def recommendations() -> dict:
         df = ch.query_pit(
             RECS, a,
             columns="rec_id AS id, symbol, name, industry, action, sleeve, horizon, "
-                    "entry_lo, entry_hi, stop, target, qty, notional, would_qty, "
+                    "entry_lo, entry_hi, stop, target, atr14, qty, notional, would_qty, "
                     "would_notional, would_risk_rupees, afford_note, risk_rupees, "
                     "risk_pct, rr, cost_bps, expectancy_atr, composite, reasons, "
                     "trend_20, trend_63, trend_252, "
@@ -412,11 +426,28 @@ def recommendations() -> dict:
             df = df.unique(subset=["id"], keep="last").sort(
                 ["action", "composite"], descending=[False, True]
             ).head(60)
+        from ta_quant.challenger import realistic_display_target
+        from ta_quant.nightly import current_portfolio
+
+        open_syms = {p.symbol for p in current_portfolio(ch).positions}
         rows = []
         for r in _rows(df):
+            if r.get("action") in ("HOLD", "SELL", "TRIM") and r.get("symbol") not in open_syms:
+                continue
+            lo_px = float(r.get("entry_lo") or 0.0)
+            hi_px = float(r.get("entry_hi") or 0.0)
+            st_px = float(r.get("stop") or 0.0)
+            tg_px = float(r.get("target") or 0.0)
+            if r.get("horizon") == "POSITIONAL" and hi_px > 0 and tg_px >= hi_px * 1.8:
+                mid_px = round((lo_px + hi_px) / 2.0, 2) if lo_px > 0 else hi_px
+                disp_tg = realistic_display_target(
+                    mid_px, st_px, "POSITIONAL", entry_hi=hi_px, atr=float(r.get("atr14") or 0.0)
+                )
+                r["target"] = disp_tg
+                r["rr"] = round((disp_tg - mid_px) / max(0.01, mid_px - st_px), 2)
             rows.append({
                 **{k: v for k, v in r.items()
-                   if k not in ("barrier_state", "barrier_wide", "p_up", "p_dn", "p_vert",
+                   if k not in ("atr14", "barrier_state", "barrier_wide", "p_up", "p_dn", "p_vert",
                                 "ci_lo", "ci_hi", "n_eff", "barrier_reason")},
                 "barrier": {
                     "state": r.get("barrier_state") or "UNAVAILABLE",
@@ -521,9 +552,15 @@ def portfolio() -> dict:
             # FROZEN_CONTROL backtest onto the live account as one line -- a
             # simulated -12.7% presented as your money. The UI has an honest
             # "needs 2 sessions" empty state; the backtest lives on /api/backtest.
+            # FINAL: ev.equity_daily is a ReplacingMergeTree keyed (arm, d), and the
+            # intraday monitor and the nightly run both write a row for the same d.
+            # Until a background merge (timing not guaranteed, I-08) both rows are
+            # returned in arbitrary order, so "keep last" could pick the 15:30
+            # last-traded-price mark over the nightly official-close mark. FINAL
+            # resolves to the most recently inserted row at read time.
             eq_df = ch.query_df(
                 "SELECT d, arm, equity, cash, deployed, heat_pct, drawdown AS drawdown_pct "
-                "FROM ev.equity_daily WHERE arm = 'DETERMINISTIC' ORDER BY d ASC LIMIT 1000"
+                "FROM ev.equity_daily FINAL WHERE arm = 'DETERMINISTIC' ORDER BY d ASC LIMIT 1000"
             )
             if not eq_df.is_empty():
                 eq_df = eq_df.unique(subset=["d"], keep="last").sort("d")
@@ -531,20 +568,55 @@ def portfolio() -> dict:
         except Exception:  # noqa: BLE001
             equity_curve = []
 
-        # ADR-0005 benchmark over the live book's own dates. md.benchmark_1d
-        # was never populated, so this chart never had a benchmark line.
+        # ADR-0005 benchmark over the live book's own dates: read md.benchmark_1d first,
+        # falling back to md.index_1d if benchmark_1d has not yet synced.
         benchmark_curve = []
         if equity_curve:
             try:
                 lo, hi = equity_curve[0]["d"], equity_curve[-1]["d"]
-                benchmark_curve = _rows(ch.query_pit(
-                    "md.index_1d", a, columns="d, index_name AS index_id, close, knowledge_time",
-                    where=f"index_name = 'Nifty 500' AND d >= '{lo}' AND d <= '{hi}'", order_by="d ASC",
-                ).sort("knowledge_time").unique(subset=["d"], keep="last").sort("d").drop("knowledge_time"))
-                for r in benchmark_curve:
-                    r["series_kind"], r["tri_source"] = "PRICE", "PUBLISHED_PRICE"
+                bm_df = ch.query_pit(
+                    "md.benchmark_1d", a,
+                    columns="d, index_id, series_kind, close, tri_source, knowledge_time",
+                    where=f"index_id = 'NIFTY500' AND d >= '{lo}' AND d <= '{hi}'",
+                    order_by="d ASC",
+                )
+                if not bm_df.is_empty():
+                    benchmark_curve = _rows(
+                        bm_df.sort("knowledge_time").unique(subset=["d"], keep="last").sort("d").drop("knowledge_time")
+                    )
+                else:
+                    benchmark_curve = _rows(ch.query_pit(
+                        "md.index_1d", a, columns="d, index_name AS index_id, close, knowledge_time",
+                        where=f"index_name = 'Nifty 500' AND d >= '{lo}' AND d <= '{hi}'", order_by="d ASC",
+                    ).sort("knowledge_time").unique(subset=["d"], keep="last").sort("d").drop("knowledge_time"))
+                    for r in benchmark_curve:
+                        r["series_kind"], r["tri_source"] = "PRICE", "PUBLISHED_PRICE"
             except Exception:  # noqa: BLE001
                 benchmark_curve = []
+
+        benchmark_return_pct: float | None = None
+        excess_return_pct: float | None = None
+        if len(equity_curve) >= 2 and len(benchmark_curve) >= 2:
+            eq0 = float(equity_curve[0]["equity"])
+            eq1 = float(equity_curve[-1]["equity"])
+            bm0 = float(benchmark_curve[0]["close"])
+            bm1 = float(benchmark_curve[-1]["close"])
+            if eq0 > 0 and bm0 > 0:
+                port_ret = (eq1 / eq0) - 1.0
+                bm_ret = (bm1 / bm0) - 1.0
+                benchmark_return_pct = round(bm_ret, 6)
+                excess_return_pct = round(port_ret - bm_ret, 6)
+
+        from ta_quant.learning import summarize_independent_outcomes
+        try:
+            det_out = ch.query_pit(
+                "ev.outcomes", a,
+                columns="symbol, entry_date, exit_date, r_multiple, uniqueness_w",
+                where="arm = 'DETERMINISTIC'",
+            )
+            independent_outcomes = summarize_independent_outcomes(det_out)
+        except Exception:  # noqa: BLE001
+            independent_outcomes = {"n_raw": 0, "n_eff": 0.0, "win_rate": None, "mean_r": None}
 
         try:
             import json
@@ -575,26 +647,69 @@ def portfolio() -> dict:
         except Exception:  # noqa: BLE001
             trades = []
 
+        from ta_quant.challenger import realistic_display_target, runner_stage_rules
+        from ta_quant.weights import load_challenger_weights
+
+        w_mv = load_challenger_weights()
+        pos_rows = []
+        for p in pf.positions:
+            is_runner = bool(p.horizon == "POSITIONAL" or p.target >= p.entry * 1.8)
+            eff_tr, active_dma = runner_stage_rules(p.entry, p.stop, p.last, w_mv)
+            disp_target = (
+                realistic_display_target(
+                    max(p.entry, p.last), p.stop, p.horizon, entry_hi=max(p.entry, p.last)
+                )
+                if is_runner
+                else (p.target if p.target > 0 else None)
+            )
+            denom = max(0.01, p.entry - p.stop) if p.entry > p.stop else max(0.01, p.last - p.stop)
+            disp_rr = (
+                round((disp_target - max(p.entry, p.last)) / denom, 2)
+                if disp_target is not None and disp_target > max(p.entry, p.last)
+                else None
+            )
+            pos_rows.append({
+                "symbol": p.symbol,
+                "industry": p.industry,
+                "qty": p.qty,
+                "entry": p.entry,
+                "last": p.last,
+                "stop": p.stop,
+                "target": disp_target,
+                "exec_target": p.target if p.target > 0 else None,
+                "rr": disp_rr,
+                "trailing_runner": is_runner,
+                "trail_pct": eff_tr if is_runner else None,
+                "dma_floor": active_dma if is_runner else None,
+                "pnl": (p.last - p.entry) * p.qty,
+                "pnl_pct": (p.last / p.entry - 1) if p.entry else 0.0,
+                "risk_rupees": p.risk_rupees,
+                "opened": p.opened.isoformat() if hasattr(p.opened, "isoformat") else str(p.opened),
+                "horizon": p.horizon,
+            })
+
         return {
             "equity": pf.equity, "cash": pf.cash, "deployed": pf.deployed,
             "n_positions": len(pf.positions),
-            "heat_pct": pf.heat_pct, "drawdown_pct": pf.drawdown_pct,
+            "heat_pct": pf.principal_heat_pct, "drawdown_pct": pf.drawdown_pct,
             "watermark": max(pf.watermark, pf.equity),
-            "positions": [
-                {"symbol": p.symbol, "industry": p.industry, "qty": p.qty,
-                 "entry": p.entry, "last": p.last, "stop": p.stop,
-                 "target": p.target if p.target > 0 else None,
-                 "pnl": (p.last - p.entry) * p.qty,
-                 "pnl_pct": (p.last / p.entry - 1) if p.entry else 0.0,
-                 "risk_rupees": p.risk_rupees,
-                 "opened": p.opened.isoformat() if hasattr(p.opened, "isoformat") else str(p.opened),
-                 "horizon": p.horizon}
-                for p in pf.positions
-            ],
+            "positions": pos_rows,
             "trades": trades,
             "equity_curve": equity_curve,
             "benchmark_curve": benchmark_curve,
+            "benchmark_return_pct": benchmark_return_pct,
+            "excess_return_pct": excess_return_pct,
+            "independent_outcomes": independent_outcomes,
         }
+
+
+@app.post("/api/portfolio/sync-live")
+def sync_live_portfolio() -> dict:
+    """Fetch free live / 15m intraday prices (Yahoo -> Google fallback) for open positions."""
+    from ta_quant.intraday import sync_intraday_positions
+
+    with _ch() as ch:
+        return sync_intraday_positions(ch, force=True)
 
 
 # ------------------------------------------------------------------ paper trading
@@ -645,6 +760,15 @@ def paper_buy(body: dict) -> dict:
         horizon = str(rec.get("horizon") or body.get("horizon") or "SWING")
         sleeve = str(rec.get("sleeve") or body.get("sleeve") or "MOMENTUM_BREAKOUT")
 
+        from ta_quant.weights import load_challenger_weights
+
+        w_mv = load_challenger_weights()
+        exec_target = (
+            round(price * w_mv.target_multiple, 2)
+            if horizon == "POSITIONAL" and not body.get("target")
+            else target
+        )
+
         pos_df = pl.DataFrame([{
             "as_of": a.ts,
             "symbol": symbol,
@@ -653,7 +777,7 @@ def paper_buy(body: dict) -> dict:
             "entry": price,
             "last": price,
             "stop": stop,
-            "target": target,
+            "target": exec_target,
             "opened": d,
             "horizon": horizon,
             "sleeve": sleeve,
@@ -1160,21 +1284,25 @@ def industries() -> dict:
         rows = []
         for ind in names:
             cap = (cfg.finserv_max_pct if ind == cfg.finserv_industry
-                   else cfg.max_industry_pct)
+                   else TIERED_DEFAULT.max_industry_pct)
             notional = pf.industry_notional(ind)
+            ind_heat = pf.industry_heat(ind)
+            ind_heat_pct = ind_heat / pf.equity if pf.equity else 0.0
             headroom_rupees = pf.equity * cap - notional
+            headroom_frac = (headroom_rupees / (pf.equity * cap)
+                             if pf.equity and cap else None)
             rows.append({
                 "industry": ind, "notional": notional,
                 "pct_equity": notional / pf.equity if pf.equity else 0.0,
-                "n_names": pf.industry_names(ind), "cap_pct": cap,
-                # Both, explicitly named. `headroom` alone was ambiguous: the
-                # dashboard could not tell rupees from a fraction and had to
-                # guess from magnitude, which silently stops working the day
-                # a fraction happens to exceed 1.0.
+                "n_names": pf.industry_names(ind),
+                "max_names": TIERED_DEFAULT.max_industry_names,
+                "cap_pct": cap,
+                "heat_rupees": ind_heat,
+                "heat_pct": ind_heat_pct,
+                "heat_cap_pct": TIERED_DEFAULT.max_industry_heat_pct,
                 "headroom_rupees": headroom_rupees,
-                "headroom_frac": (headroom_rupees / (pf.equity * cap)
-                                  if pf.equity and cap else None),
-                "headroom": headroom_rupees,   # deprecated alias
+                "headroom_frac": headroom_frac,
+                "headroom": headroom_frac,
             })
         return {"as_of": d.isoformat() if d else None, "rows": rows}
 
@@ -1311,6 +1439,35 @@ def simulation(sessions: int | None = None) -> dict:
                  f"realised daily returns (FROZEN_CONTROL rules). Interval is the 5th-95th percentile of "
                  f"one-year return; {r['sim_p_loss']:.0%} of paths lose money. It assumes the future "
                  f"resembles that history -- it is not a forecast."),
+    }
+
+
+@app.get("/api/strategies")
+def strategies() -> dict:
+    """Registered Champion + parallel Research shadow strategies and promotion verdicts."""
+    from ta_quant.strategies import evaluate_promotion_gates, load_strategy_registry
+
+    specs = load_strategy_registry()
+    with _ch() as ch:
+        a = _now()
+        try:
+            gates = evaluate_promotion_gates(ch, a)
+        except Exception:  # noqa: BLE001
+            gates = []
+    gate_by_id = {g["strategy_id"]: g for g in gates}
+    return {
+        "strategies": [
+            {
+                "strategy_id": s.strategy_id,
+                "role": s.role,
+                "arm": s.arm.value,
+                "risk_mode": s.risk_mode,
+                "enabled": s.enabled,
+                "description": s.description,
+                "promotion": gate_by_id.get(s.strategy_id),
+            }
+            for s in specs
+        ],
     }
 
 

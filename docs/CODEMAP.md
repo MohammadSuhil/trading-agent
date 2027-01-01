@@ -165,6 +165,35 @@ Polite HTTP client.
   - `get_bytes(self, url: str, *, subdir: str='misc', reuse: bool=True, archive: bool=True, headers: dict[str, str] | None=None, allow_404: bool=False) -> bytes |...` -- Fetch `url`, archiving the body. Returns None on an allowed 404.
   - `close(self) -> None`
 
+### `packages/datafeed/src/ta_datafeed/intraday.py`
+
+Free live & 15-minute intraday NSE quotes for active positions.
+
+- `class IntradayBar` -- One intraday OHLCV candle timestamped in UTC.
+- `class IntradayQuote` -- Live intraday snapshot + intraday candle series for one NSE equity.
+- `fetch_yahoo_intraday(symbol: str, *, interval: str='15m', raw_root: Path | str='data/raw', timeout: float=10.0, client: httpx.Client | None=None) -> Intraday...` -- Fetch 15m intraday candles + live quote from Yahoo Finance (`query2` -> `query1`).
+- `fetch_google_intraday(symbol: str, *, raw_root: Path | str='data/raw', timeout: float=10.0, client: httpx.Client | None=None) -> IntradayQuote` -- Fallback live NSE quote fetcher using Google Finance.
+- `fetch_live_quotes(symbols: Sequence[str], *, interval: str='15m', raw_root: Path | str='data/raw', timeout: float=10.0) -> dict[str, IntradayQuote]` -- Fetch intraday quotes for `symbols`: Yahoo 15m primary, Google Finance fallback.
+- `bars_to_clickhouse_df(quotes: Sequence[IntradayQuote]) -> pl.DataFrame` -- Convert fetched intraday bars into `md.bars_1m` schema.
+
+### `packages/datafeed/src/ta_datafeed/news_gemini.py`
+
+Gemini-backed news ingestion, company intelligence, and management governance risk.
+
+- `class NewsEventType(StrEnum)` -- Closed set of news and corporate-announcement event classes.
+- `class PromoterPledgeTier(StrEnum)` -- Promoter share-pledge severity tier.
+- `class AuditorFlag(StrEnum)` -- Auditor reporting hygiene and independence flag.
+- `class RegulatoryFlag(StrEnum)` -- Exchange / SEBI regulatory scrutiny flag.
+- `class CapitalAllocationFlag(StrEnum)` -- Capital allocation and minority-shareholder governance flag.
+- `class GuidanceTrackRecord(StrEnum)` -- Historical management guidance delivery track record.
+- `archive_raw_bytes(kind: str, raw_bytes: bytes, *, d: date, doc_id: str, raw_root: Path | None=None) -> Path` -- Persist immutable raw bytes under `data/raw/{kind}/YYYY/MM/DD/{doc_id}.json` BEFORE parsing (I-07).
+- `pit_knowledge_time(dissemination_utc: datetime, first_seen_utc: datetime) -> datetime` -- Return PIT knowledge_time = max(dissemination_utc, first_seen_utc) in UTC.
+- `extract_news_event(headline: str, body: str, *, source: str, url: str, dissemination_utc: datetime, first_seen_utc: datetime, valid_symbols: set[str], prior_...` -- Archive raw news bytes first, classify event via cached Gemini or offline fallback, and return `nx.news_features` row + `degraded_mode`.
+- `compute_management_risk_score(*, promoter_pledge_tier: PromoterPledgeTier, auditor_flag: AuditorFlag, regulatory_flag: RegulatoryFlag, capital_allocation_fla...` -- Compute deterministic management governance risk score in [0.0, 1.0] and `avoid_gate`.
+- `extract_company_and_management_risk(filing_text: str, *, symbol: str, as_of_quarter: date, as_of_date: date, filed_at_utc: datetime, first_seen_utc: datetime...` -- Archive raw filing bytes first, extract company profile & governance flags, and score risk deterministically.
+- `build_news_feature_panel(news_rows: pl.DataFrame, mgmt_rows: pl.DataFrame, *, as_of_d: date) -> pl.DataFrame` -- Build PIT-safe per-symbol trailing 1d/5d/20d decayed news features joined with latest management risk.
+- `evaluate_news_ablation_gate(*, rank_ic: float, bss_price_only: float, bss_with_news: float, n_eff: float) -> tuple[str, dict[str, float]]` -- Evaluate M7 news ablation gate: PROMOTE iff n_eff >= 30, rank_ic >= 0.020, and delta_bss > 0.
+
 ### `packages/datafeed/src/ta_datafeed/parse/constituents.py`
 
 Parser for niftyindices.com constituent CSVs.
@@ -277,10 +306,24 @@ P(target hit), P(stop hit), P(time-stop) -- the most dangerous numbers here.
 
 V2 Challenger Strategy (ADR-0007): Sortino Risk-Adjusted Momentum with Monthly Rank-Buffer.
 
+- `runner_stage_rules(entry: float, cur_stop: float, peak_price: float, w: ChallengerWeights) -> tuple[float, int]` -- Return `(effective_trail_pct, active_dma_window)` for a POSITIONAL runner.
+- `runner_ratchet_stop(*, variant: str='V1', entry: float, cur_stop: float, max_high: float, close: float, w: ChallengerWeights, atr: float=0.0, sma20_above: bo...` -- Variant-matched continuous profit-spline trail with progressive zero-loss floor.
+- `realistic_display_target(ref_price: float, stop: float, horizon: str, *, entry_hi: float=0.0, atr: float=0.0) -> float` -- Compute a realistic UI/plan milestone target while backend runners keep 5x ceiling.
+- `compute_multivariant_bonus(res_mom_63: float, er_63: float, sym_barrier_edge: float, up_dn_vol_20: float) -> float` -- Additive orthogonal meta-voter composite bonus over Sortino baseline rank.
 - `monthly_rebalance_dates(sessions: Sequence[date]) -> set[date]` -- Return the first observed session of each `(year, month)` across sorted sessions.
+- `tactical_session_dates(sessions: Sequence[date]) -> set[date]` -- Return the first observed session of each ISO half-week (Mon-Wed, Thu-Sun) -- the tactical cadence.
+- `is_tactical_session(d: date, prev_session: date | None) -> bool` -- True when `d` opens a new half-week bucket relative to the prior observed session.
+- `cadence_week_index(d: date) -> int` -- Whole weeks since a fixed Monday epoch -- a window-independent sub-cadence key.
+- `variant_of(sleeve: str, reasons: Sequence[str] | None=None) -> str` -- Recover the MetaVoter variant of a live position from what is persisted.
+- `v1_stop_pct(natr: float) -> float` -- V1 initial stop distance: 2.8 x NATR clamped to [6.2%, 12%].
+- `tactical_stop_pct(variant: str) -> float` -- Tactical initial stop: 6% for the swing variants (V3/V5), 7.5% for V2/V4.
+- `min_entry_notional(variant: str) -> float` -- Position floor for a new lot of `variant` -- V1 Rs 25k, every tactical variant Rs 20k.
+- `max_trade_risk_rupees(variant: str, equity: float) -> float` -- Per-trade principal-risk budget in rupees for a new `variant` lot.
+- `max_slot_notional(variant: str, equity: float) -> float` -- Upper bound on a new lot's notional before the risk budget is applied.
+- `variant_may_enter(variant: str, d: date, *, is_rebalance: bool, is_tactical: bool) -> bool` -- Calendar cadence gate for a new entry, identical in backtest and live.
 - `score_universe_v2(day_panel: pl.DataFrame, *, tradeable: set[str] | None=None, cfg: RiskConfig=DEFAULT, weights: ChallengerWeights | None=None, use_pit_liqui...` -- Cross-sectional Sortino-momentum ranking with hard liquidity/price gates.
 - `screen_session_v2(day_panel: pl.DataFrame, *, d: date, portfolio: Portfolio, is_rebalance_day: bool=True, tradeable: set[str] | None=None, use_pit_liquidity:...` -- Produce live recommendation cards matching `pipeline.run_nightly` schema.
-- `run_backtest_v2(bars: pl.DataFrame, members: pl.DataFrame, *, start_date: date | None=None, end_date: date | None=None, initial_equity: float=500000.0, arm: ...` -- Execute v2 Sortino-Momentum Monthly Rank-Buffer backtest via `PaperBroker`.
+- `run_backtest_v2(bars: pl.DataFrame, members: pl.DataFrame, *, start_date: date | None=None, end_date: date | None=None, initial_equity: float=500000.0, arm: ...` -- Execute v2 MetaVoter + 4-Tier Risk Engine backtest via `PaperBroker`.
 
 ### `packages/quant/src/ta_quant/factors/correlation.py`
 
@@ -297,21 +340,122 @@ Vectorised price/volume factors.
 
 - `add_price_factors(df: pl.DataFrame) -> pl.DataFrame` -- Add the standard factor set (~70 strictly-trailing factors).
 
+### `packages/quant/src/ta_quant/features_store.py`
+
+Materialized daily feature store (`md.features_1d`) and ML factor catalog.
+
+- `to_features_1d_frame(panel: pl.DataFrame, d: date, as_of: AsOf) -> pl.DataFrame` -- Map `build_panel(...)` output for session `d` onto the exact `md.features_1d` schema.
+- `materialize_features_1d(ch: GuardedClient, panel: pl.DataFrame, d: date, as_of: AsOf) -> int` -- Insert session `d`'s feature rows into `md.features_1d`. Skips if empty.
+- `load_features_1d(ch: GuardedClient, start_d: date, end_d: date, as_of: AsOf) -> pl.DataFrame` -- PIT-guarded read from `md.features_1d` over `[start_d, end_d]`, deduplicated on `(symbol, d)`.
+
+### `packages/quant/src/ta_quant/intraday.py`
+
+Intraday 15-minute position monitor for active open positions.
+
+- `is_nse_market_hours(now_utc: datetime | None=None) -> bool` -- True when `now_utc` falls within Mon-Fri 09:15..15:45 IST.
+- `step_intraday_book(ch: GuardedClient, quotes: dict[str, IntradayQuote], *, now_utc: datetime | None=None, run_id: str | None=None, allow_stale_eod: bool=Fals...` -- Advance open positions against live 15-minute quotes & candles.
+- `sync_intraday_positions(ch: GuardedClient | None=None, *, force: bool=False, interval: str='15m', raw_root: str='data/raw', now_utc: datetime | None=None, al...` -- Fetch free live 15m data for active open positions and step the paper book.
+
+### `packages/quant/src/ta_quant/learning.py`
+
+PIT-safe learning loop: uniqueness weights, isotonic calibration, benchmark sync,
+
+- `compute_uniqueness_weights(outcomes: pl.DataFrame) -> pl.DataFrame` -- Attach López de Prado interval-concurrency `uniqueness_w` in (0, 1] per row.
+- `summarize_independent_outcomes(outcomes: pl.DataFrame) -> dict[str, Any]` -- Report outcome statistics weighted by `uniqueness_w` (independent trades only).
+- `fit_confidence_calibrator(outcomes: pl.DataFrame, *, as_of_d: date, min_n_eff: float=30.0) -> Callable[[float], float] | None` -- Fit a PIT-safe isotonic calibrator on independent resolved outcomes (`exit_date <= as_of_d`).
+- `sync_benchmark_1d(ch: GuardedClient, as_of: AsOf) -> int` -- Populate `md.benchmark_1d` from `md.index_1d` (`Nifty 500`) for any missing dates.
+- `update_attribution_and_posteriors(ch: GuardedClient, d: date, as_of: AsOf) -> tuple[int, int]` -- Populate `ev.attribution` and `ev.posteriors` from PIT-bounded resolved outcomes.
+
+### `packages/quant/src/ta_quant/ml/__init__.py`
+
+Purged walk-forward ML ensemble & feature attribution package.
+
+
+### `packages/quant/src/ta_quant/ml/ensemble.py`
+
+Pure-NumPy 3-model ML ensemble (Histogram GBDT + Oblivious Trees + Ridge Anchor).
+
+- `class HistogramGBDT` -- Histogram-binned gradient boosted decision trees (regression or binary logistic).
+  - `fit(self, X: np.ndarray, y: np.ndarray, *, sample_weight: np.ndarray | None=None, feature_names: Sequence[str] | None=None) -> HistogramGBDT`
+  - `predict_raw(self, X: np.ndarray) -> np.ndarray`
+  - `predict(self, X: np.ndarray) -> np.ndarray`
+  - `predict_proba(self, X: np.ndarray) -> np.ndarray`
+  - `explain_row(self, x: np.ndarray | Sequence[float], feature_names: Sequence[str] | None=None) -> list[tuple[str, float]]` -- Exact path-based feature attributions summing to `raw(x) - expected_value`.
+  - `to_dict(self) -> dict[str, Any]`
+  - `from_dict(cls, d: Mapping[str, Any]) -> HistogramGBDT`
+- `class ObliviousTreeEnsemble` -- Symmetric depth-4 oblivious trees (CatBoost-style) with L2 leaf shrinkage.
+  - `fit(self, X: np.ndarray, y: np.ndarray, *, sample_weight: np.ndarray | None=None, feature_names: Sequence[str] | None=None) -> ObliviousTreeEnsemble`
+  - `predict_raw(self, X: np.ndarray) -> np.ndarray`
+  - `predict(self, X: np.ndarray) -> np.ndarray`
+  - `explain_row(self, x: np.ndarray | Sequence[float], feature_names: Sequence[str] | None=None) -> list[tuple[str, float]]`
+  - `to_dict(self) -> dict[str, Any]`
+  - `from_dict(cls, d: Mapping[str, Any]) -> ObliviousTreeEnsemble`
+- `class RidgeLinearAnchor` -- Closed-form standardized L2 ridge regression / IRLS logistic calibration anchor.
+  - `fit(self, X: np.ndarray, y: np.ndarray, *, sample_weight: np.ndarray | None=None, feature_names: Sequence[str] | None=None) -> RidgeLinearAnchor`
+  - `predict_raw(self, X: np.ndarray) -> np.ndarray`
+  - `predict(self, X: np.ndarray) -> np.ndarray`
+  - `explain_row(self, x: np.ndarray | Sequence[float], feature_names: Sequence[str] | None=None) -> list[tuple[str, float]]`
+  - `to_dict(self) -> dict[str, Any]`
+  - `from_dict(cls, d: Mapping[str, Any]) -> RidgeLinearAnchor`
+- `class MetaEnsembleModel` -- Two-stage 3-model ML ensemble (Ranker + Triple-Barrier Classifier + Isotonic Calibrator).
+  - `fit(self, X: np.ndarray, y_ret: np.ndarray, y_bin: np.ndarray, *, sample_weight: np.ndarray | None=None, feature_names: Sequence[str] | None=None) -> MetaEns...` -- Fit Stage-1 rankers on `y_ret` and Stage-2 classifiers on `y_bin`.
+  - `fit_calibrator(self, probs: np.ndarray, y_bin: np.ndarray, *, sample_weight: np.ndarray | None=None, min_n_eff: float=30.0) -> bool` -- Fit optional PIT-safe isotonic calibrator on OOS Stage-2 probabilities.
+  - `predict_raw(self, X: np.ndarray) -> np.ndarray` -- Mean Stage-1 predicted return across the 3 ranker models.
+  - `predict_rank(self, X: np.ndarray, dates: Sequence[Any] | None=None) -> np.ndarray` -- Stage-1 cross-sectional rank-average in `[0, 1]` across all 3 models.
+  - `predict_uncalibrated_proba(self, X: np.ndarray) -> np.ndarray` -- Mean Stage-2 win probability across the 3 binary classifiers before calibration.
+  - `predict_proba(self, X: np.ndarray) -> np.ndarray` -- Stage-2 triple-barrier win probability in `(0, 1)`, calibrated if isotonic knots exist.
+  - `top_shap_drivers(self, row: np.ndarray | Sequence[float] | Mapping[str, Any], feature_cols: Sequence[str] | None=None, k: int=3) -> list[tuple[str, float]]` -- Return top-`k` signed feature attributions explaining the row's Stage-2 prediction.
+  - `to_dict(self) -> dict[str, Any]`
+  - `to_json_bytes(self) -> bytes`
+  - `compute_sha256(self) -> str`
+  - `save(self, path: Path | str) -> str` -- Serialize ensemble to canonical JSON at `path` and return its SHA-256 hex digest.
+  - `from_dict(cls, d: Mapping[str, Any]) -> MetaEnsembleModel`
+  - `load(cls, path: Path | str) -> MetaEnsembleModel` -- Load ensemble from canonical JSON at `path` and attach verified `model_sha`.
+
+### `packages/quant/src/ta_quant/ml/walkforward.py`
+
+Purged & embargoed walk-forward cross-validation and PIT-only ML training.
+
+- `purged_embargoed_splits(entry_dates: Sequence[date], exit_dates: Sequence[date], *, train_min_sessions: int=120, test_sessions: int=40, embargo_sessions: int...` -- Build expanding walk-forward folds with strict purging and session embargo.
+- `compute_triple_barrier_labels(bars: pl.DataFrame, *, horizon_sessions: int=20, stop_atr: float=1.5, target_atr: float=2.0) -> pl.DataFrame` -- Compute pessimistic same-bar triple-barrier labels and interval uniqueness weights.
+- `train_or_load_pit_ensemble(panel: pl.DataFrame, *, as_of_d: date, model_dir: Path | None=None, horizon_sessions: int=20) -> tuple[MetaEnsembleModel, dict[str...` -- Train PIT-only (`exit_date < as_of_d`) or load cached ensemble for `as_of_d`.
+
 ### `packages/quant/src/ta_quant/nightly.py`
 
 Database I/O for the nightly run. The pipeline itself stays pure.
 
 - `as_of_for(d: date) -> AsOf` -- The decision instant for a REPLAY of session `d`: 18:30 IST, in UTC.
 - `latest_session(ch: GuardedClient) -> date` -- Most recent session present in the store.
+- `anchor_load_start(start: date) -> date` -- Floor the first loaded bar to the first day of its calendar quarter.
 - `load_panel_inputs(ch: GuardedClient, d: date, *, a: AsOf, lookback: int=LOOKBACK_SESSIONS) -> tuple[pl.DataFrame, pl.DataFrame]` -- Bars and dated index membership, both PIT-bounded at `a`.
-- `current_portfolio(ch: GuardedClient, *, equity: float=500000.0) -> Portfolio` -- Rebuild the open book. Empty on a fresh install, which is the honest
+- `load_entry_reasons(ch: GuardedClient, a: AsOf, keys: Iterable[tuple[str, date]]) -> dict[tuple[str, date], list[str]]` -- Reason codes of the BUY card that opened each `(symbol, opened)` lot.
+- `current_portfolio(ch: GuardedClient, *, equity: float=500000.0, as_of: AsOf | None=None) -> Portfolio` -- Rebuild the open book. Empty on a fresh install, which is the honest
+- `is_bear_shock(macro_regime: str | None, breadth_50: float | None) -> bool` -- True when runner trails tighten to `w.bear_shock_winner_trail_pct`.
+- `trail_stop_candidate(*, variant: str, entry: float, cur_stop: float, max_high: float, close: float, w: ChallengerWeights, bear_shock: bool=False, atr: float=...` -- The raised stop for one lot, or None -- shared by backtest, EOD, and 15m intraday.
+- `max_hold_sessions(variant: str, w: ChallengerWeights) -> int` -- The backtest's `Order.max_sessions` for a lot of `variant`.
+- `exec_target_multiple(variant: str, w: ChallengerWeights, *, atr: float=0.0, price: float=0.0) -> float` -- Execution-target multiple of entry, per variant.
+- `effective_exec_target(*, variant: str, horizon: str, entry: float, stored_target: float, w: ChallengerWeights) -> float` -- The target a held lot is actually exited at, identically at EOD and intraday.
+- `heat_ratchet_stops(positions: Sequence[Position], equity: float) -> dict[str, float]` -- TIER-04 principal-heat ratchet: `{symbol: new_stop}` for lots it tightens.
+- `live_macro_state(ch: GuardedClient, a: AsOf, d: date, bars: pl.DataFrame) -> tuple[str | None, float | None]` -- `(macro_regime, breadth_50)` on session `d`, built the way the backtest builds it.
 - `benchmark_return(ch: GuardedClient, a: AsOf, start: date, end: date) -> float | None` -- Benchmark return over a backtest's dates, measured like the strategy's.
 - `load_index_regime(ch: GuardedClient, d: date, a: AsOf) -> pl.DataFrame` -- Regime series for the live arm, from index bars knowable at `a` (PIT).
-- `execute_nightly(d: date | None=None, *, equity: float=500000.0, replay: bool=False) -> RunResult` -- Run tonight's screen.
+- `detect_interior_gaps(ch: GuardedClient, lookback_days: int=60) -> list[date]` -- Return ingested trading sessions between `min(d)` and `max(d)` of `ev.recommendations`
+- `verify_nightly_completion(ch: GuardedClient, d: date) -> dict[str, bool]` -- Verify that `ev.recommendations`, `md.regime_daily`, and `ev.equity_daily` have rows for `d`.
+- `pending_sessions(ch: GuardedClient, latest_d: date) -> list[date]` -- Return ingested market sessions after the last completed nightly run up to `latest_d`.
+- `execute_nightly(d: date | None=None, *, equity: float=500000.0, replay: bool=False) -> RunResult` -- Run tonight's screen (and backfill any prior missed/failed sessions first).
 - `resolve_past_recommendations(ch: GuardedClient, bars: pl.DataFrame, d: date, as_of: datetime) -> int` -- Evaluate past BUY and WATCH recommendations against historical paths to record outcomes.
 - `step_paper_book(ch: GuardedClient, res: RunResult, bars: pl.DataFrame, *, auto_buy: bool=True) -> None` -- Advance the paper trading book: mark MTM, resolve exits on daily bars,
 - `persist(ch: GuardedClient, res: RunResult) -> dict[str, int]` -- Write the run's outputs. Each table is independent, so one failure does
 - `execute_backtest(sessions: int=126, *, persist_results: bool=True, arm: str='FROZEN_CONTROL', regime_filter: bool=False, run_id: str | None=None, entry_block...` -- Execute historical backtest over recent sessions and optionally persist equity curve.
+
+### `packages/quant/src/ta_quant/orchestrator.py`
+
+Phase 4 Lean Gemini Orchestrator & V2 Numeric Dossier Validator.
+
+- `extract_numeric_literals(text: str) -> list[float]` -- Extract numeric literals from financial prose, handling Indian formatting.
+- `validate_orchestrator_output(rationale: str, allowed_numbers: Sequence[float], *, tolerance: float=0.005) -> tuple[bool, list[float]]` -- Invariant P-07 / Validator V2: verify every number in ``rationale`` is grounded.
+- `build_candidate_dossier(candidate: Mapping[str, Any], *, portfolio: Portfolio, ml_pred: Mapping[str, Any] | None=None, mgmt_risk: Mapping[str, Any] | None=No...` -- Build a byte-stable candidate dossier with grounded ``allowed_numbers``.
+- `run_lean_orchestrator(candidates: Sequence[Mapping[str, Any]], *, portfolio: Portfolio, ml_preds: Mapping[str, Mapping[str, Any]] | None=None, mgmt_risks: Ma...` -- Evaluate top candidates via Gemini 2.5 Pro with V2 grounding and offline fallback.
 
 ### `packages/quant/src/ta_quant/pipeline.py`
 
@@ -337,6 +481,9 @@ Index-based market regime: deterministic rules on the benchmark index (ADR-0004)
 - `class EntryBlock` -- One rule: no NEW long while `source`'s regime is in `regimes`.
   - `blocks(self, breadth: Regime, index: Regime | None) -> bool`
   - `describe(self) -> str`
+- `class MacroRegime(StrEnum)` -- 4-state causal macro market regime for ensemble meta-voting and adaptive trails.
+- `compute_hurst_rs(log_returns: Sequence[float]) -> float` -- Rescaled-range (R/S) Hurst exponent clamped to `[0.05, 0.95]` (`0.5` if `< 60` bars).
+- `classify_macro_regime_panel(index_bars: pl.DataFrame, vix_bars: pl.DataFrame | None=None, *, breadth_by_date: Mapping[date, float] | None=None, index_name: s...` -- Classify every session strictly causally into the 4-state `MacroRegime`.
 
 ### `packages/quant/src/ta_quant/stats.py`
 
@@ -347,12 +494,26 @@ Statistical validation, Deflated Sharpe Ratio, and bootstrap expectancy.
 - `probabilistic_sharpe_ratio(sr: float, sr_benchmark: float, n_obs: int, *, skew: float=0.0, kurt: float=3.0) -> float` -- Probabilistic Sharpe Ratio (Bailey & López de Prado 2012).
 - `expected_max_sharpe(n_trials: int, std_sr: float=1.0) -> float` -- Expected Maximum Sharpe Ratio under N independent trials (Bailey & López de Prado 2014).
 - `deflated_sharpe_ratio(sr: float, n_obs: int, n_trials: int, *, skew: float=0.0, kurt: float=3.0, std_sr: float=1.0) -> float` -- Deflated Sharpe Ratio (Bailey & López de Prado 2014).
+- `compute_empirical_trial_dsr(daily_returns: Sequence[float], trial_daily_sharpes: Sequence[float], *, min_daily_sr_std: float=0.0) -> tuple[float, float]` -- Compute DSR using the empirical cross-trial daily Sharpe dispersion.
 - `min_trl(sr: float, sr_benchmark: float=0.0, *, skew: float=0.0, kurt: float=3.0, alpha: float=0.05) -> float` -- Minimum Track Record Length in number of observations (Bailey & López de Prado 2012).
 - `bootstrap_expectancy_ci(r_multiples: Sequence[float], *, n_boot: int=1000, ci: float=0.9, seed: int=42) -> tuple[float, float, float]` -- Deterministic seeded bootstrap confidence interval for mean expectancy (R-multiples).
 - `class BacktestStats` -- Summary statistics for backtest and paper trading performance.
-- `compute_backtest_stats(equity_curve: Sequence[Mapping[str, Any]], outcomes: Sequence[Mapping[str, Any]], *, n_trials: int=1, initial_equity: float=500000.0) ...` -- Compute comprehensive backtest performance and deflated risk statistics.
+- `compute_backtest_stats(equity_curve: Sequence[Mapping[str, Any]], outcomes: Sequence[Mapping[str, Any]], *, n_trials: int=1, initial_equity: float=500000.0, ...` -- Compute comprehensive backtest performance and deflated risk statistics.
 - `class ForwardSimulation`
 - `block_bootstrap_forward(daily_returns: Sequence[float], *, n_trades: int, horizon: int=252, n_paths: int=2000, hold_sessions: int=10, seed: int=20261111, n_b...` -- Stationary block bootstrap (Politis & Romano 1994) of one-year outcomes.
+
+### `packages/quant/src/ta_quant/strategies.py`
+
+Parallel strategy registry, isolated shadow books, and promotion gates.
+
+- `class StrategySpec` -- Immutable specification of a registered Champion or Research strategy.
+- `load_strategy_registry(path: Path=STRATEGIES_PATH) -> tuple[StrategySpec, ...]` -- Load and validate the strategy registry.
+- `champion_strategy(specs: Sequence[StrategySpec]) -> StrategySpec` -- Return the single enabled CHAMPION strategy from `specs`.
+- `research_strategies(specs: Sequence[StrategySpec]) -> list[StrategySpec]` -- Return all enabled RESEARCH challenger strategies from `specs`.
+- `load_shadow_portfolio(ch: GuardedClient, strategy_id: str, *, initial_equity: float=500000.0) -> Portfolio` -- Rebuild a shadow strategy's portfolio strictly from `ev.strategy_*` tables.
+- `step_research_strategy(ch: GuardedClient, spec: StrategySpec, panel: pl.DataFrame, bars: pl.DataFrame, members: pl.DataFrame, *, d: date, as_of: AsOf, index_...` -- Advance one `RESEARCH` strategy by one session into `ev.strategy_*` only.
+- `run_parallel_research_strategies(ch: GuardedClient, panel: pl.DataFrame, bars: pl.DataFrame, members: pl.DataFrame, *, d: date, as_of: AsOf, index_regime: pl...` -- Run all enabled RESEARCH strategies on shared PIT inputs with per-strategy isolation.
+- `evaluate_promotion_gates(ch: GuardedClient, as_of: AsOf, *, min_n_eff: float=30.0, registry_path: Path=STRATEGIES_PATH, initial_equity: float=500000.0) -> li...` -- Evaluate every RESEARCH strategy against Champion, V1_FROZEN_CONTROL, and Nifty 500.
 
 ### `packages/quant/src/ta_quant/trend.py`
 
@@ -372,6 +533,20 @@ Frozen Control Scoring Weights (Milestone M2.13, Invariant P-04).
 - `load_challenger_weights(path: Path=WEIGHTS_V2_PATH) -> ChallengerWeights` -- Load v2 challenger weights from JSON.
 
 ## packages/ledger
+
+### `packages/ledger/src/ta_ledger/adaptive_risk.py`
+
+Institutional Two-Layer Adaptive Risk Engine (Layer A rails + Layer B sizing).
+
+- `class AdaptiveRiskConfig` -- Two-layer adaptive risk parameters: Layer A hard rails + Layer B modulators.
+- `cppi_drawdown_scalar(drawdown_pct: float, dd_halt_pct: float=0.15) -> float` -- Continuous CPPI cushion multiplier in [0.0, 1.0], halting at `dd_halt_pct`.
+- `ewma_vol_scalar(index_returns: Sequence[float], target_annual_vol: float=0.14, lam: float=0.94) -> float` -- RiskMetrics EWMA volatility-targeting multiplier bounded to [0.40, 1.25].
+- `ledoit_wolf_marginal_risk_scalar(held_returns_matrix: np.ndarray, cand_returns: np.ndarray, weights: np.ndarray, *, shrinkage: float=0.25) -> float` -- Marginal risk contribution scalar in [0.40, 1.00] using shrunk covariance.
+- `overnight_gap_stress_pct(pf: Portfolio, cand_notional: float, cand_stop_dist_pct: float, cand_beta: float=1.0, shock_pct: float=0.08) -> float` -- Simultaneous overnight gap stress loss of book + candidate as fraction of equity.
+- `shrinkage_kelly_risk_pct(*, calibrated_p: float, payoff_ratio: float, n_eff: float, vol_scalar: float, dd_scalar: float, cfg: AdaptiveRiskConfig=ADAPTIVE_DEF...` -- Empirical-Bayes shrinkage fractional Kelly risk per trade within Layer A rails.
+- `dynamic_sleeve_budgets(*, regime: Regime, index_vol_annual: float, pos_expectancy_r: float=0.0, swing_expectancy_r: float=0.0, cfg: AdaptiveRiskConfig=ADAPTI...` -- Allocate equity, slot, and heat caps dynamically across POSITIONAL and SWING.
+- `daily_circuit_breaker_state(daily_return_pct: float, cfg: AdaptiveRiskConfig=ADAPTIVE_DEFAULT) -> tuple[bool, bool]` -- Return `(freeze_new_buys, tighten_trails)` from today's mark-to-market return.
+- `evaluate_adaptive_entry(pf: Portfolio, c: Candidate, *, horizon: str='POSITIONAL', regime: Regime=Regime.TREND_UP, index_returns: Sequence[float]=(), held_re...` -- Evaluate candidate under the Two-Layer Adaptive Risk Engine (Layer A rails + Layer B sizing).
 
 ### `packages/ledger/src/ta_ledger/broker/__init__.py`
 
@@ -396,12 +571,14 @@ Domain primitives for order placement, bar observation, fills, and open position
 PaperBroker and deterministic fill simulation.
 
 - `apply_costs(buy_turnover: float, sell_turnover: float, product: ProductType=ProductType.DELIVERY, *, cfg: CostConfig=DEFAULT_COSTS) -> CostBreakdown` -- Transaction cost computation via ta_core.costs.compute_costs.
+- `stop_exit_price(stop: float, bar_open: float) -> tuple[float, bool]` -- Price a stop-out on a bar that touched `stop`: `(fill_price, gapped)`.
 - `simulate_fill(item: Order | OpenLot, bar: BarData, *, product: ProductType=ProductType.DELIVERY, cfg: CostConfig=DEFAULT_COSTS) -> FillResult` -- Simulate order entry or lot exit against a daily bar.
 - `class PaperBroker` -- Session-advancing paper trading broker backed by a hash-chained event ledger.
   - `record_manifest(self, manifest: RunManifest) -> LedgerEvent` -- Record the genesis or execution manifest into the event chain.
   - `place_orders(self, orders: Sequence[Order], *, run_id: str, ts: datetime) -> list[LedgerEvent]` -- Stage pending orders for execution in subsequent sessions.
   - `trail_stop(self, order_id: str, new_stop: float, *, run_id: str, ts: datetime) -> LedgerEvent` -- Trail the protective stop of an open position upwards.
   - `schedule_exit(self, order_id: str, *, reason: str='SIGNAL_EXIT') -> None` -- Schedule an exit for an open position.
+  - `schedule_partial_exit(self, order_id: str, *, frac: float=0.5, reason: str='PARTIAL_PROFIT_2R') -> None` -- Schedule a partial exit (e.g. 50% at +2R) for the next session's open.
   - `step_session(self, d: date, bars_by_symbol: Mapping[str, BarData], *, run_id: str, ts: datetime) -> list[LedgerEvent]` -- Advance one trading session: evaluate entries, exits, lot marks, and equity.
   - `portfolio(self) -> Portfolio` -- Construct the live Portfolio snapshot from current lots and cash.
 
@@ -453,10 +630,14 @@ Capital-protection rules. Pure functions, no I/O, so every one is testable.
 - `class Position`
   - `notional(self) -> float`
   - `risk_rupees(self) -> float` -- Rupees still at risk to the CURRENT resting stop, floored at zero.
+  - `principal_risk_rupees(self) -> float` -- Principal capital at risk to the resting stop; zero once trailed above entry.
 - `class Portfolio`
   - `deployed(self) -> float`
   - `heat(self) -> float`
   - `heat_pct(self) -> float`
+  - `principal_heat(self) -> float`
+  - `principal_heat_pct(self) -> float`
+  - `industry_heat(self, industry: str) -> float`
   - `drawdown_pct(self) -> float`
   - `industry_notional(self, industry: str) -> float`
   - `industry_names(self, industry: str) -> int`
@@ -468,6 +649,10 @@ Capital-protection rules. Pure functions, no I/O, so every one is testable.
   - `headroom_pct(self) -> float | None`
 - `evaluate_entry(pf: Portfolio, c: Candidate, *, regime: Regime=Regime.UNKNOWN, cfg: RiskConfig=DEFAULT, halted: bool=False) -> Decision` -- Decide whether `c` may be opened, and at what size.
 - `rule_states(pf: Portfolio, *, regime: Regime=Regime.UNKNOWN, cfg: RiskConfig=DEFAULT) -> list[RuleStatus]` -- Current status of every book-level rule, for the dashboard.
+- `class TieredRiskConfig` -- 4-Tier Hierarchical Risk Engine configuration proven in out-of-sample simulation.
+- `tiered_regime_caps(regime: Regime, *, breadth_above_sma50: float=0.5, cfg: TieredRiskConfig=TIERED_DEFAULT) -> dict[str, float]` -- Regime-conditional dynamic slot and heat envelope for the 4-Tier Risk Engine.
+- `evaluate_tiered_entry(pf: Portfolio, c: Candidate, *, regime: Regime=Regime.TREND_UP, breadth_above_sma50: float=0.5, candidate_beta: float=1.0, portfolio_be...` -- Evaluate candidate under the 4-Tier Hierarchical Risk Engine (`<= 7.0%` portfolio heat).
+- `clamp_portfolio_principal_heat(pf: Portfolio, *, max_heat_pct: float=0.069) -> tuple[Position, ...]` -- Proportionally tighten resting stops when principal heat drifts above `max_heat_pct`.
 
 ## packages/llm
 
@@ -492,6 +677,7 @@ FastAPI read model for the dashboard.
 - `GET /api/recommendations recommendations() -> dict`
 - `GET /api/rejections rejections() -> dict`
 - `GET /api/portfolio portfolio() -> dict`
+- `POST /api/portfolio/sync-live sync_live_portfolio() -> dict` -- Fetch free live / 15m intraday prices (Yahoo -> Google fallback) for open positions.
 - `POST /api/paper/buy paper_buy(body: dict) -> dict` -- Execute a manual paper BUY order.
 - `POST /api/paper/close paper_close(body: dict) -> dict` -- Execute a manual paper exit / close order.
 - `GET /api/backtest backtest(sessions: int | None=None) -> dict` -- The stored backtest for one window -- the last run of THAT window.
@@ -501,6 +687,7 @@ FastAPI read model for the dashboard.
 - `GET /api/trend/{symbol} trend(symbol: str) -> dict`
 - `GET /api/calibration calibration() -> dict` -- Never "OK" until a calibrator exists (M8) -- a sample count is not calibration.
 - `GET /api/simulation simulation(sessions: int | None=None) -> dict` -- The forward Monte Carlo of the stored backtest for one window.
+- `GET /api/strategies strategies() -> dict` -- Registered Champion + parallel Research shadow strategies and promotion verdicts.
 
 ### `apps/api/src/ta_api/serve.py`
 
@@ -523,5 +710,6 @@ Run the API on BOTH loopback addresses: 127.0.0.1 and ::1.
 - `cmd_screen(a: argparse.Namespace) -> int` -- Run tonight's screen and print the cards.
 - `cmd_calendar(a: argparse.Namespace) -> int` -- Sessions actually OBSERVED in the store for a month.
 - `cmd_backtest(a: argparse.Namespace) -> int` -- Run historical backtest simulation over recent sessions.
+- `cmd_intraday(a: argparse.Namespace) -> int` -- Poll free live / 15-minute prices (Yahoo -> Google fallback) for open positions.
 - `cmd_status(a: argparse.Namespace) -> int`
 - `main(argv: list[str] | None=None) -> int`

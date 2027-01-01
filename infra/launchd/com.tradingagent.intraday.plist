@@ -1,0 +1,41 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>com.tradingagent.intraday</string>
+
+  <key>ProgramArguments</key>
+  <array>
+    <string>/opt/homebrew/bin/uv</string>
+    <string>run</string>
+    <string>--frozen</string>
+    <string>--directory</string>
+    <string>/Users/msuhi00/Projects/trading-agent</string>
+    <string>ta</string>
+    <string>intraday</string>
+    <string>--market-hours</string>
+  </array>
+
+  <key>WorkingDirectory</key><string>/Users/msuhi00/Projects/trading-agent</string>
+
+  <!-- Every 900s (15 minutes). Outside Mon-Fri 09:15..15:45 IST, the market-hours
+       flag exits immediately in <0.1s with zero network traffic. -->
+  <key>StartInterval</key><integer>900</integer>
+
+  <key>RunAtLoad</key><false/>
+  <key>ExitTimeOut</key><integer>180</integer>
+  <key>ProcessType</key><string>Background</string>
+  <key>LowPriorityIO</key><true/>
+
+  <key>StandardOutPath</key><string>/Users/msuhi00/Projects/trading-agent/data/logs/intraday.log</string>
+  <key>StandardErrorPath</key><string>/Users/msuhi00/Projects/trading-agent/data/logs/intraday.err.log</string>
+
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>PATH</key><string>/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+    <key>HOME</key><string>/Users/msuhi00</string>
+    <key>PREFECT_SERVER_ANALYTICS_ENABLED</key><string>false</string>
+    <key>DO_NOT_TRACK</key><string>1</string>
+  </dict>
+</dict>
+</plist>

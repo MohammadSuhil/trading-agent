@@ -473,6 +473,15 @@ def run_nightly(
             r["industry"]: r
             for r in ind_tr.filter(pl.col("d") == d).iter_rows(named=True)
         }
+    if "Unclassified" not in ind_today and not panel.is_empty():
+        mkt_tr = industry_trends(
+            panel.with_columns(pl.lit("__MARKET__").alias("industry")),
+            score_syms or trade_syms,
+        )
+        if not mkt_tr.is_empty():
+            mkt_rows = mkt_tr.filter(pl.col("d") == d).to_dicts()
+            if mkt_rows:
+                ind_today["Unclassified"] = {**mkt_rows[0], "industry": "Unclassified"}
     market_breadth = breadth_row(panel, d, market_index, score_syms)
     trade_breadth = breadth_row(panel, d, tradeable_index, trade_syms)
     breadth_rows = {
@@ -517,6 +526,11 @@ def run_nightly(
 
         all_panel_dates = sorted(panel["d"].unique().to_list())
         is_rebal = (d in monthly_rebalance_dates(all_panel_dates)) or (len(portfolio.positions) == 0)
+        # The session before d decides whether d opens a new ISO week (tactical
+        # cadence). Taken from the panel, not d - 1 day: weekends/holidays and NSE's
+        # occasional weekend sessions are whatever the bars say they are.
+        prior_dates = [x for x in all_panel_dates if x < d]
+        prev_session = prior_dates[-1] if prior_dates else None
         day_panel_v2 = panel.filter(pl.col("d") == d)
         use_pit_liq = day_panel_v2.height > 350
 
@@ -532,12 +546,20 @@ def run_nightly(
         else:
             corr_idx = ResidualCorrelationIndex(panel)
 
+        pos_max_highs: dict[str, float] = {}
+        for p in portfolio.positions:
+            p_bars = panel.filter((pl.col("symbol") == p.symbol) & (pl.col("d") > p.opened) & (pl.col("d") <= d))
+            if not p_bars.is_empty():
+                hi_val = p_bars["high"].max()
+                if hi_val is not None:
+                    pos_max_highs[p.symbol] = float(hi_val)
+
         recs = screen_session_v2(
             day_panel_v2,
             d=d,
             portfolio=portfolio,
             is_rebalance_day=is_rebal,
-            tradeable=None if use_pit_liq else (trade_syms or None),
+            tradeable=trade_syms or None,
             use_pit_liquidity=use_pit_liq,
             corr_index=corr_idx,
             ind_today=ind_today,
@@ -547,6 +569,9 @@ def run_nightly(
             block_note=(entry_block.reason if entry_block is not None and entries_blocked else ""),
             max_cards=max_cards,
             run_id=run_id,
+            prev_session=prev_session,
+            max_highs=pos_max_highs,
+            regime=regime,
         )
         
         trend_cols = [c for c in (

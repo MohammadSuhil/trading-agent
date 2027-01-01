@@ -15,6 +15,7 @@ Signatures: [docs/CODEMAP.md](../../docs/CODEMAP.md) § packages/datafeed.
 | `parse/index_close.py` | `parse_index_close`, `index_close_url` | `ind_close_all_DDMMYYYY.csv`: OHLC for every NSE index → `md.index_1d`. Feeds the regime filter (ADR-0004). Same archive host, no cookies |
 | `parse/constituents.py` | `parse_constituents` | niftyindices CSV; official `Industry` = heat-map grouping |
 | `backfill.py` | `ingest_sessions`, `refresh_constituents`, `refresh_symbol_master` | Idempotent; constituents are **dated snapshots**, never "current membership" |
+| `intraday.py` | `fetch_live_quotes`, `fetch_yahoo_intraday`, `fetch_google_intraday`, `bars_to_clickhouse_df` | Free 15m / live quotes scoped strictly to active open positions (5-12 names). Yahoo Finance v8 (`query2` -> `query1`) primary with automatic Google Finance fallback; raw bytes archived under `data/raw/YYYY/MM/DD/intraday/` before parsing |
 | `store.py` | `GuardedClient` | The only door into ClickHouse. `query_pit` is the correct read; `query_admin` is unguarded and for ops only |
 
 **Writes:** `md.bars_1d`, `md.index_1d`, `md.index_members`, `ref.symbols`.
