@@ -19,10 +19,10 @@ __all__ = [
     "WEIGHTS_V1_PATH",
     "WEIGHTS_V1_SHA256",
     "WEIGHTS_V2_PATH",
-    "ScoringWeights",
     "ChallengerWeights",
-    "load_weights",
+    "ScoringWeights",
     "load_challenger_weights",
+    "load_weights",
     "verify_v1_integrity",
 ]
 
@@ -138,6 +138,20 @@ class ChallengerWeights:
     profit_lock_gain_pct: float = 0.27
     profit_lock_trail_pct: float = 0.12
     climax_gain_pct: float = 0.60
+    breakeven_lock_r: float = 1.0
+    trail_atr_mult: float = 2.5
+    profit_lock_atr_mult: float = 2.0
+    weekly_rank_exit_buffer: int = 0
+    mom_fade_min_r: float = 0.0
+    partial_exit_r: float = 0.0
+    partial_exit_frac: float = 0.5
+    target_atr_cap_mult: float = 4.0
+    v1_floor_arm_pct: float = 0.16
+    v1_floor_slope: float = 0.55
+    v1_floor_cap_pct: float = 0.27
+    v24_floor_arm_pct: float = 0.12
+    v24_floor_slope: float = 0.50
+    v24_floor_cap_pct: float = 0.24
 
 
 def load_challenger_weights(
@@ -183,5 +197,19 @@ def load_challenger_weights(
         profit_lock_gain_pct=float(data.get("profit_lock_gain_pct", 0.27)),
         profit_lock_trail_pct=float(data.get("profit_lock_trail_pct", 0.12)),
         climax_gain_pct=float(data.get("climax_gain_pct", 0.60)),
+        breakeven_lock_r=float(data.get("breakeven_lock_r", 1.0)),
+        trail_atr_mult=float(data.get("trail_atr_mult", 2.5)),
+        profit_lock_atr_mult=float(data.get("profit_lock_atr_mult", 2.0)),
+        weekly_rank_exit_buffer=int(data.get("weekly_rank_exit_buffer", 0)),
+        mom_fade_min_r=float(data.get("mom_fade_min_r", 0.0)),
+        partial_exit_r=float(data.get("partial_exit_r", 0.0)),
+        partial_exit_frac=float(data.get("partial_exit_frac", 0.5)),
+        target_atr_cap_mult=float(data.get("target_atr_cap_mult", 4.0)),
+        v1_floor_arm_pct=float(data.get("v1_floor_arm_pct", 0.16)),
+        v1_floor_slope=float(data.get("v1_floor_slope", 0.55)),
+        v1_floor_cap_pct=float(data.get("v1_floor_cap_pct", 0.27)),
+        v24_floor_arm_pct=float(data.get("v24_floor_arm_pct", 0.12)),
+        v24_floor_slope=float(data.get("v24_floor_slope", 0.50)),
+        v24_floor_cap_pct=float(data.get("v24_floor_cap_pct", 0.24)),
     )
 

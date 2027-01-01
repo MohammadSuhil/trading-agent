@@ -17,7 +17,7 @@ from __future__ import annotations
 import math
 import uuid
 from collections.abc import Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from datetime import UTC, date, datetime, time
 from typing import TYPE_CHECKING, Any
 
@@ -28,7 +28,14 @@ from ta_core.enums import Action, Arm, Horizon, ProductType, ReasonCode, Regime,
 from ta_ledger.broker.base import BarData, Order
 from ta_ledger.broker.paper import PaperBroker
 from ta_ledger.manifest import RunManifest
-from ta_ledger.risk import DEFAULT, TIERED_DEFAULT, Portfolio, Position, RiskConfig, clamp_portfolio_principal_heat
+from ta_ledger.risk import (
+    DEFAULT,
+    TIERED_DEFAULT,
+    Portfolio,
+    Position,
+    RiskConfig,
+    clamp_portfolio_principal_heat,
+)
 
 from .barriers import BarrierModel, build_path_library
 from .factors.correlation import ResidualCorrelationIndex
@@ -44,6 +51,7 @@ __all__ = [
     "monthly_rebalance_dates",
     "realistic_display_target",
     "run_backtest_v2",
+    "runner_ratchet_stop",
     "runner_stage_rules",
     "score_universe_v2",
     "screen_session_v2",
@@ -80,6 +88,83 @@ def runner_stage_rules(
         return w.profit_lock_trail_pct, 50
 
     return w.trail_drawdown_pct, w.sma_exit_window
+
+
+def runner_ratchet_stop(
+    *,
+    variant: str = "V1",
+    entry: float,
+    cur_stop: float,
+    max_high: float,
+    close: float,
+    w: ChallengerWeights,
+    atr: float = 0.0,
+    sma20_above: bool = True,
+    bear_shock: bool = False,
+    close_guard: float = 0.998,
+) -> float | None:
+    """Variant-matched continuous profit-spline trail with progressive zero-loss floor.
+
+    V1 (252d monthly compounder): preserves the full 17% launchpad up to +18%,
+    arms a zero-loss floor at +16% (+0.5% -> +6.55% at +27%), and decays smoothly
+    17% (@+18%) -> 12% (@+27%) -> 8.5% (@+65%), tightening on climax (<20-DMA past +45%).
+
+    V2/V4 (42d positional swing): arms zero-loss floor earlier at +12% (+0.4% ->
+    +6.4% at +24%), decays smoothly 16% (@+14%) -> 11% (@+25%) -> 8% (@+50%),
+    and tightens on <20-DMA past +25% or `bear_shock=True`.
+
+    >>> from ta_quant.weights import load_challenger_weights
+    >>> w = load_challenger_weights()
+    >>> runner_ratchet_stop(variant="V1", entry=100.0, cur_stop=92.0, max_high=108.0, close=107.0, w=w) is None
+    True
+    >>> runner_ratchet_stop(variant="V1", entry=100.0, cur_stop=92.0, max_high=120.0, close=118.0, w=w)
+    102.7
+    >>> runner_ratchet_stop(variant="V2", entry=100.0, cur_stop=92.0, max_high=115.0, close=114.0, w=w)
+    101.9
+    >>> runner_ratchet_stop(variant="V1", entry=100.0, cur_stop=92.0, max_high=120.0, close=118.0, w=w, bear_shock=True)
+    109.2
+    """
+    if entry <= 0 or max_high <= 0:
+        return None
+    g = (max_high - entry) / entry
+    if g <= w.trail_activate_gain_pct:
+        return None
+
+    natr = (atr / max_high) if (atr > 0 and max_high > 0) else 0.025
+    if variant == "V1":
+        if g >= w.v1_floor_arm_pct:
+            locked_gain = 0.005 + w.v1_floor_slope * max(
+                0.0, min(g, w.v1_floor_cap_pct) - w.v1_floor_arm_pct
+            )
+            floor_px = round(entry * (1.0 + locked_gain), 2)
+        else:
+            floor_px = 0.0
+        p1 = min(1.0, max(0.0, (g - 0.18) / 0.09))
+        p2 = min(1.0, max(0.0, (g - 0.27) / 0.38))
+        tr = 0.170 - 0.050 * p1 - 0.035 * p2
+        if g >= 0.45 and not sma20_above:
+            tr = min(tr, max(0.060, min(0.080, 2.5 * natr)))
+    else:
+        if g >= w.v24_floor_arm_pct:
+            locked_gain = 0.004 + w.v24_floor_slope * max(
+                0.0, min(g, w.v24_floor_cap_pct) - w.v24_floor_arm_pct
+            )
+            floor_px = round(entry * (1.0 + locked_gain), 2)
+        else:
+            floor_px = 0.0
+        p1 = min(1.0, max(0.0, (g - 0.14) / 0.11))
+        p2 = min(1.0, max(0.0, (g - 0.25) / 0.25))
+        tr = 0.160 - 0.050 * p1 - 0.030 * p2
+        if g >= 0.25 and not sma20_above:
+            tr = min(tr, max(0.055, min(0.080, 2.5 * natr)))
+
+    if bear_shock:
+        tr = min(tr, w.bear_shock_winner_trail_pct)
+
+    cs = max(floor_px, round(max_high * (1.0 - tr), 2))
+    if cs > cur_stop and cs < close * close_guard:
+        return cs
+    return None
 
 
 def realistic_display_target(
@@ -501,6 +586,9 @@ def screen_session_v2(
     max_cards: int = 25,
     run_id: str | None = None,
     prev_session: date | None = None,
+    max_highs: dict[str, float] | None = None,
+    regime: Regime = Regime.CHOP,
+    enforce_sleeve_budgets: bool = False,
 ) -> pl.DataFrame:
     """Produce live recommendation cards matching `pipeline.run_nightly` schema.
 
@@ -568,8 +656,8 @@ def screen_session_v2(
         ret_z20_pos = float(row.get("ret_z_20") or 0.0)
         hold_days = (d - pos.opened).days if hasattr(pos.opened, "year") else 0
 
-        peak_ref = max(close, high, pos.last)
-        eff_trail, active_dma = runner_stage_rules(pos.entry, pos.stop, peak_ref, w)
+        peak_ref = max(close, high, pos.entry, pos.last, float((max_highs or {}).get(pos.symbol, 0.0)))
+        _eff_trail, active_dma = runner_stage_rules(pos.entry, pos.stop, peak_ref, w)
         vn = pos.variant or variant_of(pos.sleeve)
 
         # Backtest `sma*_above_m` semantics: close strictly above the average. A stage's
@@ -589,14 +677,28 @@ def screen_session_v2(
         # fills the stop on `low <= stop` (I-14). Testing the close here let
         # a card say HOLD for a position the same run then stopped out.
         hit_stop = low <= pos.stop
-        # Rank/DMA and V2/V4 trend exits are *rebalance* decisions in the backtest; an
-        # intra-month DMA dip is ridden out under the trailing stop. Checking them daily
-        # here sold positions the backtest that justified the strategy kept.
+        # Monthly rebalance exits + optional weekly re-rank (top 50) + opt-in momentum-fade exit.
+        risk_r_pos = (pos.entry - pos.stop) if pos.entry > pos.stop else (pos.entry * w.initial_stop_pct)
         hit_rank = is_rebalance_day and vn == "V1" and rk > w.hold_rank_buffer
+        hit_weekly_rank = (
+            not hit_rank
+            and is_tactical_day
+            and vn == "V1"
+            and w.weekly_rank_exit_buffer > 0
+            and bool(rank_map)
+            and rk > w.weekly_rank_exit_buffer
+        )
         hit_sma = is_rebalance_day and vn == "V1" and not dma_ok
         hit_v24 = (
             is_rebalance_day and vn in _V24_VARIANTS
             and (not s200_ok or (not s50_ok and close < pos.entry))
+        )
+        hit_mom_fade = (
+            w.mom_fade_min_r > 0
+            and vn not in TACTICAL_VARIANTS
+            and risk_r_pos > 0
+            and peak_ref >= pos.entry + w.mom_fade_min_r * risk_r_pos
+            and (not s20_ok or not s50_ok)
         )
         # V3 OU exit: the backtest reads the OU s-score from its ensemble store. The
         # live panel only carries it if an `ou_s` column is present; otherwise the
@@ -612,7 +714,10 @@ def screen_session_v2(
             and pos.horizon == Horizon.SWING.value
             and ((ou_s is None and close >= pos.entry * 1.03 and ret_z20_pos >= 0.45) or hold_days >= 18)
         )
-        is_sell = hit_stop or hit_rank or hit_sma or hit_v24 or hit_ou or hit_swing_exit
+        is_sell = (
+            hit_stop or hit_rank or hit_weekly_rank or hit_sma or hit_v24
+            or hit_mom_fade or hit_ou or hit_swing_exit
+        )
 
         if is_sell:
             action = Action.SELL.value
@@ -628,6 +733,9 @@ def screen_session_v2(
             elif hit_rank:
                 reasons = [ReasonCode.REGIME_RISK_OFF.value]
                 note = f"ROTATE: RANK_BUFFER_EXIT rank {rk} > {w.hold_rank_buffer} on rebalance"
+            elif hit_weekly_rank:
+                reasons = [ReasonCode.REGIME_RISK_OFF.value]
+                note = f"ROTATE: WEEKLY_RANK_EXIT rank {rk} > {w.weekly_rank_exit_buffer} on weekly re-rank"
             elif hit_sma:
                 reasons = [ReasonCode.REGIME_RISK_OFF.value]
                 note = f"TREND_REVERSAL: SMA{active_dma}_BREAK close broke below {active_dma}-DMA stack on rebalance"
@@ -638,6 +746,10 @@ def screen_session_v2(
                     + ("closed below 200-DMA" if not s200_ok else "below 50-DMA and under entry")
                     + " on rebalance"
                 )
+            elif hit_mom_fade:
+                reasons = [ReasonCode.REGIME_RISK_OFF.value]
+                broken_ma = "20-DMA" if not s20_ok else "50-DMA"
+                note = f"TREND_REVERSAL: MOM_FADE_EXIT {vn} >= +{w.mom_fade_min_r}R closed below {broken_ma}"
             elif hit_ou:
                 reasons = [ReasonCode.REGIME_RISK_OFF.value]
                 note = f"OU_EXIT: s-score {float(ou_s):.2f} >= {OU_EXIT_S_SCORE} after {sessions_held} sessions"
@@ -657,11 +769,11 @@ def screen_session_v2(
             ind_counts[pos.industry] = ind_counts.get(pos.industry, 0) + 1
             reasons = [ReasonCode.MULTI_HORIZON_MOMENTUM.value, ReasonCode.MA_STACK_ALIGNED.value]
             dma_tag = (
-                f"above {active_dma}-DMA ({round(eff_trail * 100)}% trail)"
-                if active_dma < 200
+                f"above {active_dma}-DMA (NATR profit ratchet)"
+                if peak_ref > pos.entry * (1.0 + w.trail_activate_gain_pct)
                 else f"above {active_dma}-DMA"
             )
-            peak_bar = max(close, high)
+            peak_bar = peak_ref
             if vn in TACTICAL_VARIANTS:
                 # Backtest V3/V5 trail: once +4% above entry, 6% off the peak, never
                 # below entry + 0.2% (a winner may not become a loser).
@@ -676,11 +788,21 @@ def screen_session_v2(
                     note = f"HOLD: {vn} rank #{rk} <= {w.hold_rank_buffer}, {dma_tag}"
                 else:
                     note = f"HOLD: {vn} {pos.horizon} position {dma_tag}"
-                if peak_bar > pos.entry * (1.0 + w.trail_activate_gain_pct):
-                    cand_st = round(peak_bar * (1.0 - eff_trail), 2)
-                    st = max(round(pos.stop, 2), cand_st) if cand_st < close * 0.998 else round(pos.stop, 2)
-                else:
-                    st = round(pos.stop, 2)
+                st = round(pos.stop, 2)
+                cand_st = runner_ratchet_stop(
+                    variant=vn,
+                    entry=pos.entry,
+                    cur_stop=st,
+                    max_high=peak_bar,
+                    close=close,
+                    w=w,
+                    atr=atr,
+                    sma20_above=s20_ok,
+                    bear_shock=False,
+                    close_guard=0.998,
+                )
+                if cand_st is not None:
+                    st = cand_st
 
         pos_h = pos.horizon if strict_prod and pos.horizon else Horizon.POSITIONAL.value
         e_lo = round(pos.entry * (1.0 - w.entry_band_pct), 2)
@@ -814,6 +936,23 @@ def screen_session_v2(
     legacy_slot_notional = max(55_000.0, (portfolio.equity * 0.92) / eff_max_pos)
     max_pair_corr = MAX_PAIR_RESIDUAL_CORR if strict_prod else w.max_pair_corr
     v3_week = cadence_week_index(d) % V3_CADENCE_WEEKS == 0
+
+    from ta_ledger.adaptive_risk import dynamic_sleeve_budgets
+
+    horizon_slots: dict[str, int] = {"POSITIONAL": 0, "SWING": 0}
+    horizon_notional: dict[str, float] = {"POSITIONAL": 0.0, "SWING": 0.0}
+    horizon_risk_rs: dict[str, float] = {"POSITIONAL": 0.0, "SWING": 0.0}
+    for hp in hold_positions:
+        hk = "SWING" if hp.horizon == Horizon.SWING.value else "POSITIONAL"
+        c_px = hold_meta[hp.symbol][0]
+        horizon_slots[hk] += 1
+        horizon_notional[hk] += hp.qty * c_px
+        horizon_risk_rs[hk] += hp.principal_risk_rupees
+    sleeve_budgets = (
+        dynamic_sleeve_budgets(regime=regime, index_vol_annual=0.14)
+        if enforce_sleeve_budgets
+        else None
+    )
 
     corr_wset: set[date] | None = None
     if corr_index is not None:
@@ -960,10 +1099,26 @@ def screen_session_v2(
         stop = round(close * (1.0 - stop_pct), 2)
         target = realistic_display_target(close, stop, cand_horizon, entry_hi=entry_hi, atr=atr)
 
+        h_key = "SWING" if cand_horizon == Horizon.SWING.value else "POSITIONAL"
+        if strict_prod and enforce_sleeve_budgets and sleeve_budgets is not None:
+            h_budget = sleeve_budgets[h_key]
+            rem_sleeve_eq_rs = max(0.0, portfolio.equity * h_budget["equity_cap_pct"] - horizon_notional[h_key])
+            rem_sleeve_heat_rs = max(0.0, portfolio.equity * h_budget["heat_cap_pct"] - horizon_risk_rs[h_key])
+            sleeve_ok = (
+                (horizon_slots[h_key] < int(h_budget["slot_cap"]))
+                and (rem_sleeve_eq_rs >= floor_rs)
+                and (rem_sleeve_heat_rs >= portfolio.equity * MIN_PORTFOLIO_HEAT_HEADROOM_PCT)
+            )
+        else:
+            rem_sleeve_eq_rs = slot_cap
+            rem_sleeve_heat_rs = rem_heat_rs
+            sleeve_ok = True
+
         can_buy = (
             rebal_ok
             and not entries_blocked
             and buys_placed < slots_free
+            and sleeve_ok
             and ind_ok
             and corr_ok
             and heat_ok
@@ -975,8 +1130,18 @@ def screen_session_v2(
             # Risk-budgeted size, then a hard floor: a lot that cannot clear its
             # variant floor is rejected (WATCH), never rounded up into it (I-11).
             max_trade_risk_rs = max_trade_risk_rupees(variant_code, portfolio.equity)
-            risk_cap_alloc = min(max_trade_risk_rs, rem_heat_rs, rem_sec_rs) / stop_pct if strict_prod else slot_cap
-            alloc = min(slot_cap, risk_cap_alloc, avail_cash / ENTRY_CASH_BUFFER, adtv_20 * cfg.max_pct_of_adtv)
+            risk_cap_alloc = (
+                min(max_trade_risk_rs, rem_heat_rs, rem_sec_rs, rem_sleeve_heat_rs) / stop_pct
+                if strict_prod
+                else slot_cap
+            )
+            alloc = min(
+                slot_cap,
+                risk_cap_alloc,
+                rem_sleeve_eq_rs if (strict_prod and enforce_sleeve_budgets) else slot_cap,
+                avail_cash / ENTRY_CASH_BUFFER,
+                adtv_20 * cfg.max_pct_of_adtv,
+            )
             cand_qty = int(alloc // close)
             cand_notional = round(cand_qty * close, 2)
             if cand_notional >= floor_rs:
@@ -989,6 +1154,9 @@ def screen_session_v2(
                 trade_risk_rs = round(cand_notional * stop_pct, 2)
                 ind_notional[ind] = ind_notional.get(ind, 0.0) + cand_notional
                 ind_risk_rs[ind] = ind_risk_rs.get(ind, 0.0) + trade_risk_rs
+                horizon_slots[h_key] += 1
+                horizon_notional[h_key] += cand_notional
+                horizon_risk_rs[h_key] += trade_risk_rs
                 cur_open_risk_rs += trade_risk_rs
                 avail_cash -= cand_notional * ENTRY_CASH_BUFFER
                 afford_note = (
@@ -1656,7 +1824,6 @@ def _run_metavoter_4tier_backtest(
     max_port_heat_entry = w.tiered_max_portfolio_heat_pct
     min_v1_notional = min_entry_notional("V1")
     min_tac_notional = TACTICAL_MIN_NOTIONAL
-    bear_tr = w.bear_shock_winner_trail_pct
 
     lot_var: dict[str, str] = {}
     session_regimes: dict[date, str] = {}
@@ -1698,12 +1865,52 @@ def _run_metavoter_4tier_backtest(
                     if oid not in broker.pending_exits:
                         broker.schedule_exit(oid, reason="OU_EXIT")
             else:
-                stage_tr, _ = runner_stage_rules(lot.entry_price, lot.stop, lot.max_high_seen, w)
-                eff_trail = min(stage_tr, bear_tr) if (reg == MacroRegime.BEAR_HIGH_VOL_SHOCK.value and b50 < 0.35) else stage_tr
-                if lot.max_high_seen > lot.entry_price * (1.0 + w.trail_activate_gain_pct):
-                    cs = round(lot.max_high_seen * (1.0 - eff_trail), 2)
-                    if cs > lot.stop and cs < lp * 0.998:
-                        broker.trail_stop(oid, cs, run_id=run_id, ts=session_ts)
+                risk_r = (
+                    (lot.entry_price - lot.initial_stop)
+                    if lot.entry_price > lot.initial_stop
+                    else (lot.entry_price * w.initial_stop_pct)
+                )
+                # Partial exit at +2R (opt-in when partial_exit_r > 0)
+                if (
+                    w.partial_exit_r > 0
+                    and not lot.partial_exited
+                    and lot.qty >= 2
+                    and risk_r > 0
+                    and lot.max_high_seen >= lot.entry_price + w.partial_exit_r * risk_r
+                ):
+                    broker.schedule_partial_exit(
+                        oid, frac=w.partial_exit_frac, reason="PARTIAL_PROFIT_2R"
+                    )
+                # Daily momentum-fade exit: close below 20/50-DMA (opt-in when mom_fade_min_r > 0)
+                if (
+                    w.mom_fade_min_r > 0
+                    and si >= 0
+                    and risk_r > 0
+                    and lot.max_high_seen >= lot.entry_price + w.mom_fade_min_r * risk_r
+                    and (
+                        float(ds.sma20_above_m[ti, si]) <= 0.5
+                        or float(ds.sma50_above_m[ti, si]) <= 0.5
+                    )
+                ):
+                    if oid not in broker.pending_exits:
+                        broker.schedule_exit(oid, reason="MOM_FADE_EXIT")
+                is_shock = reg == MacroRegime.BEAR_HIGH_VOL_SHOCK.value and b50 < 0.35
+                atr_v = float(ds.atr14_m[ti, si]) if (si >= 0 and np.isfinite(ds.atr14_m[ti, si])) else 0.0
+                s20_ok_tr = float(ds.sma20_above_m[ti, si]) > 0.5 if si >= 0 else True
+                cs = runner_ratchet_stop(
+                    variant=vn,
+                    entry=lot.entry_price,
+                    cur_stop=lot.stop,
+                    max_high=lot.max_high_seen,
+                    close=lp,
+                    w=w,
+                    atr=atr_v,
+                    sma20_above=s20_ok_tr,
+                    bear_shock=is_shock,
+                    close_guard=0.998,
+                )
+                if cs is not None:
+                    broker.trail_stop(oid, cs, run_id=run_id, ts=session_ts)
 
         # Tier-1 Hard Principal Heat Ratchet (<= 7.0% hard ceiling)
         eq = broker.cash + sum((bmap[l.symbol].close if l.symbol in bmap else l.last_price) * l.qty for l in broker.open_lots.values())
@@ -1751,8 +1958,11 @@ def _run_metavoter_4tier_backtest(
             )
             cp = bmap[lot.symbol].close if lot.symbol in bmap else lot.last_price
             rk = rank_map.get(lot.symbol, 999_999)
-            if is_rebal and vn == "V1" and (rk > w.hold_rank_buffer or not dma_ok):
+            if is_rebal and vn == "V1" and ((rank_map and rk > w.hold_rank_buffer) or not dma_ok):
                 broker.schedule_exit(oid, reason="RANK_BUFFER_EXIT" if rk > w.hold_rank_buffer else f"SMA{active_dma}_BREAK")
+                exiting_notional += cp * lot.qty
+            elif is_tactical and vn == "V1" and w.weekly_rank_exit_buffer > 0 and rank_map and rk > w.weekly_rank_exit_buffer:
+                broker.schedule_exit(oid, reason="WEEKLY_RANK_EXIT")
                 exiting_notional += cp * lot.qty
             elif is_rebal and vn == "V24" and (not s200_ok or (not s50_ok and cp < lot.entry_price)):
                 broker.schedule_exit(oid, reason="V24_TREND_BREAK")
@@ -1876,12 +2086,17 @@ def _run_metavoter_4tier_backtest(
                         continue
                     seq += 1
                     oid = f"{d.isoformat()}-{cand.symbol}-{seq}"
+                    atr_vk = float(ds.atr14_m[ti, cand.sym_idx]) if (cand.sym_idx >= 0 and np.isfinite(ds.atr14_m[ti, cand.sym_idx])) else 0.0
+                    if vk in ("V3", "V5") and atr_vk > 0 and cand.close > 0:
+                        tgt_mult_vk = min(1.35, max(1.06, 1.0 + w.target_atr_cap_mult * (atr_vk / cand.close)))
+                    else:
+                        tgt_mult_vk = 1.35 if vk in ("V3", "V5") else 2.2
                     orders.append(Order(
                         order_id=oid, symbol=cand.symbol, industry=ind, placed_d=d,
                         entry_lo=round(cand.close * 0.97, 2),
                         entry_hi=round(cand.close * 1.03, 2),
                         stop=round(cand.close * (1.0 - stop_p), 2),
-                        target=round(cand.close * (1.35 if vk in ("V3", "V5") else 2.2), 2),
+                        target=round(cand.close * tgt_mult_vk, 2),
                         qty=qty, horizon=cand.horizon, sleeve=cand.sleeve, arm=arm_obj,
                         reasons=cand.reasons, max_sessions=(20 if vk in ("V3", "V5") else w.v24_max_sessions),
                     ))
@@ -1955,6 +2170,8 @@ def run_backtest_v2(
 
     if cfg.min_listed_sessions >= 150:
         rebal_needed = monthly_rebalance_dates(all_sessions) | {active_sessions[0]}
+        if w.weekly_rank_exit_buffer > 0:
+            rebal_needed |= tactical_session_dates(all_sessions)
         ds = _build_ensemble_store(
             bars, members, w=w, cfg=cfg, rebal_dates=rebal_needed,
             use_pit_liquidity=use_pit_liquidity, index_bars=index_bars, vix_bars=vix_bars,

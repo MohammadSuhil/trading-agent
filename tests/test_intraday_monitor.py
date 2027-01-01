@@ -135,11 +135,11 @@ def test_intraday_two_stage_trailing_stop_gives_early_room_and_locks_post_target
         as_of=datetime(2026, 11, 17, 9, 30, tzinfo=UTC),
         source="yahoo_15m",
         bars=(
-            # Bar 1: +16% (116 < +27% Target 1) -> wide 17% trail raises stop to 116 * 0.83 = 96.28
+            # Bar 1: +16% -> V1 profit floor locks 100.5
             IntradayBar(ts=datetime(2026, 11, 17, 4, 0, tzinfo=UTC), open=101.0, high=116.0, low=100.5, close=114.0, volume=10000),
-            # Bar 2: normal pullback to 101.0 (> 96.28) -> NOT shaken out early! Rallies to 130 (+30% >= +27%) -> tight 12% trail = 114.40!
+            # Bar 2: pullback to 101.0 (> 100.5) -> NOT shaken out! Rallies to 130 (+30%) -> S3 spline = 114.76!
             IntradayBar(ts=datetime(2026, 11, 17, 6, 0, tzinfo=UTC), open=114.0, high=130.0, low=101.0, close=128.0, volume=12000),
-            # Bar 3: afternoon reversal to 113.0 (<= 114.40) -> exits in locked profit at 114.40!
+            # Bar 3: afternoon reversal to 113.0 (<= 114.76) -> exits in locked profit at 114.76!
             IntradayBar(ts=datetime(2026, 11, 17, 8, 45, tzinfo=UTC), open=127.0, high=127.5, low=113.0, close=113.5, volume=15000),
         ),
     )
@@ -148,7 +148,7 @@ def test_intraday_two_stage_trailing_stop_gives_early_room_and_locks_post_target
     ev = pl.concat(ch.inserts["ev.ledger_events"])
     payload = json.loads(ev.filter(pl.col("kind") == "EXIT_FILL")["payload"][0])
     assert payload["barrier_hit"] == "DOWN"
-    assert payload["price"] == 114.40
+    assert payload["price"] == 114.76
     assert payload["pnl_rupees"] > 6_000
 
 
@@ -191,3 +191,119 @@ def test_realistic_display_target_produces_sensible_rr_instead_of_5x() -> None:
     assert 1727.72 < tgt <= 1677.4 * 1.35
     rr = round((tgt - 1677.4) / (1677.4 - 1540.52), 2)
     assert 2.0 <= rr <= 4.0
+
+
+class _StaleEodFakeCH(_FakeCH):
+    def __init__(self, positions: pl.DataFrame, latest_rec_d: date, latest_bar_d: date) -> None:
+        super().__init__(positions)
+        self._latest_rec_d = latest_rec_d
+        self._latest_bar_d = latest_bar_d
+
+    def query_pit(self, table: str, *_a: object, **_k: object) -> pl.DataFrame:
+        if table == "ev.recommendations":
+            return pl.DataFrame({"hi": [self._latest_rec_d]})
+        if table == "md.bars_1d":
+            return pl.DataFrame({"hi": [self._latest_bar_d]})
+        return pl.DataFrame()
+
+
+def test_intraday_skips_when_eod_is_stale_preventing_cupid_crash_exit() -> None:
+    """When nightly missed 2+ weekdays (e.g. Dec 18 -> Dec 31), intraday monitor
+    must refuse to close stale OPEN lots at Dec 31's gap-down price."""
+    ch = _StaleEodFakeCH(
+        positions=pl.DataFrame([{
+            "as_of": datetime(2026, 12, 19, 6, 38, tzinfo=UTC),
+            "symbol": "CUPID",
+            "industry": "Healthcare",
+            "qty": 91,
+            "entry": 430.95,
+            "last": 442.85,
+            "stop": 387.86,
+            "target": 948.09,
+            "opened": date(2026, 12, 17),
+            "horizon": "POSITIONAL",
+            "sleeve": "MOMENTUM_BREAKOUT",
+            "status": "OPEN",
+            "pnl": 1082.9,
+        }]),
+        latest_rec_d=date(2026, 12, 18),
+        latest_bar_d=date(2026, 12, 18),
+    )
+    quote = IntradayQuote(
+        symbol="CUPID",
+        session_date=date(2026, 12, 31),
+        last_price=198.15,
+        day_high=292.05,
+        day_low=198.15,
+        as_of=datetime(2026, 12, 31, 10, 14, tzinfo=UTC),
+        source="yahoo_15m",
+        bars=(
+            IntradayBar(
+                ts=datetime(2026, 12, 31, 3, 45, tzinfo=UTC),
+                open=289.65, high=292.05, low=280.0, close=285.0, volume=100000,
+            ),
+        ),
+    )
+    res = step_intraday_book(ch, {"CUPID": quote}, now_utc=datetime(2026, 12, 31, 10, 14, tzinfo=UTC))
+    assert res["skipped"] is True
+    assert "stale EOD" in res["reason"]
+    assert res["closed"] == []
+    assert "ev.positions" not in ch.inserts
+    assert "ev.ledger_events" not in ch.inserts
+
+
+def test_step_paper_book_blocks_duplicate_rebuy_on_overlapping_closed_lot() -> None:
+    """Catch-up on Dec 21 must not re-buy CUPID if a Dec 17 lot was already closed on Dec 31."""
+    from types import SimpleNamespace
+
+    from ta_core.enums import Regime
+    from ta_quant.nightly import step_paper_book
+
+    ch = _FakeCH(pl.DataFrame([{
+        "as_of": datetime(2026, 12, 31, 10, 14, tzinfo=UTC),
+        "symbol": "CUPID",
+        "industry": "Healthcare",
+        "qty": 91,
+        "entry": 430.95,
+        "last": 289.65,
+        "stop": 387.86,
+        "target": 948.09,
+        "opened": date(2026, 12, 17),
+        "horizon": "POSITIONAL",
+        "sleeve": "MOMENTUM_BREAKOUT",
+        "status": "CLOSED",
+        "pnl": -12947.47,
+    }]))
+    recs = pl.DataFrame([{
+        "symbol": "CUPID",
+        "industry": "Healthcare",
+        "action": "BUY",
+        "qty": 90,
+        "entry_lo": 431.7,
+        "entry_hi": 431.7,
+        "stop": 388.53,
+        "target": 561.21,
+        "horizon": "POSITIONAL",
+        "sleeve": "MOMENTUM_BREAKOUT",
+        "reasons": ["V2_POS"],
+        "afford_note": "V2 slot",
+    }])
+    bars = pl.DataFrame([{
+        "d": date(2026, 12, 21),
+        "symbol": "CUPID",
+        "open": 442.85,
+        "high": 444.25,
+        "low": 430.0,
+        "close": 431.7,
+        "turnover": 2e8,
+    }])
+    res = SimpleNamespace(
+        run_id="TEST-CATCHUP",
+        d=date(2026, 12, 21),
+        as_of=datetime(2026, 12, 31, 13, 15, tzinfo=UTC),
+        regime=Regime.CHOP,
+        recommendations=recs,
+    )
+    step_paper_book(ch, res, bars, auto_buy=True)
+    assert "ev.positions" not in ch.inserts
+    assert "ev.ledger_events" not in ch.inserts

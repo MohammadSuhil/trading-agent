@@ -48,6 +48,7 @@ PIT_TABLES: frozenset[str] = frozenset({
     # recomputing a probability with data that arrived after the decision.
     "ev.recommendations",
     "nx.news_features", "nx.filings", "nx.events",
+    "nx.company_profiles", "nx.management_risk",
     "fn.statements", "fn.ratios", "fn.shareholding", "fn.estimates",
     "ev.outcomes", "ev.attribution", "ev.posteriors",
 })

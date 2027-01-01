@@ -87,6 +87,10 @@ _TERMS: tuple[Term, ...] = (
        "The stock has done better than the Nifty 50 index over the period.",
        "Shows the strength is not just the whole market floating upward.",
        "reason"),
+    _t("STOP_DISCIPLINE", "Price hit the stop line",
+       "The stock fell to the pre-set exit price where losses are cut or locked gains are protected.",
+       "Exiting automatically when the stop line is touched prevents a small drop from turning into a deep loss.",
+       "reason"),
     _t("ADX_TRENDING", "Moving with conviction",
        "A measure of trend strength is high, meaning the price is travelling "
        "in one direction rather than chopping sideways.",
